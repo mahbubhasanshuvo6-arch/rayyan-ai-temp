@@ -54,6 +54,11 @@ const SERVICE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "";
 // frontend's anonymous fallback from a real user session without relying on
 // an env var that may differ from the frontend's value after key rotation.
 function isAnonKeyToken(token: string): boolean {
+  // New-format Supabase publishable keys (sb_publishable_...) are not JWTs,
+  // so the JWT-payload check below cannot recognise them. Treat them as the
+  // anon key so anonymous requests use the ownerLabel path instead of being
+  // mistaken for an invalid user JWT (which returned 401 "session expired").
+  if (token.startsWith("sb_publishable_")) return true;
   try {
     const parts = token.split(".");
     if (parts.length < 2) return false;
