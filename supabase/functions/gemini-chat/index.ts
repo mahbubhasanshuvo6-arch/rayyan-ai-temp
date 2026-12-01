@@ -334,6 +334,14 @@ const OPENROUTER_TIMEOUT_MS = 30000;
 const HF_TIMEOUT_MS = 30000;
 const OLLAMA_TIMEOUT_MS = 30000;
 
+// Vision routing: images need a vision-capable model. Gemini sees them
+// natively (inlineData); Groq's text models (e.g. gpt-oss-120b) cannot —
+// sending an image request to them silently drops the image. So image
+// requests try Gemini Vision first, then Groq's vision model (Llama 4
+// Scout, OpenAI-style image_url parts). Never send images to a text-only model.
+const GEMINI_VISION_MODEL = "gemini-3.8-flash";
+const GROQ_VISION_MODEL = "meta-llama/llama-4-scout-17b-16e-instruct";
+
 async function callGemini(
   model: string,
   systemPrompt: string,
@@ -478,6 +486,87 @@ async function callGroq(
   } catch (e) {
     if (e instanceof Error && e.name === "AbortError") {
       const err = new Error("Groq request timed out.") as Error & { status: number };
+      err.status = 504;
+      throw err;
+    }
+    throw e;
+  } finally {
+    clearTimeout(to);
+    if (signal) signal.removeEventListener("abort", onExternalAbort);
+  }
+}
+
+// ---------- Provider call: Groq Vision (Llama 4 Scout, image_url parts) ----------
+// Groq's text models cannot see images. The vision model takes OpenAI-style
+// content parts: {type:"text"} + {type:"image_url", image_url:{url: dataUrl}}.
+// Returns a normal ProviderResult; throws with .status on HTTP/timeout errors.
+async function callGroqVision(
+  model: string,
+  systemPrompt: string,
+  history: Array<{ role: string; content: string }>,
+  message: string,
+  images: Array<{ name: string; type: string; dataUrl: string }>,
+  temperature: number,
+  maxTokens: number,
+  signal?: AbortSignal
+): Promise<ProviderResult> {
+  const contentParts: Array<Record<string, unknown>> = [
+    { type: "text", text: message || "এই ছবিটি সম্পর্কে বিস্তারিত বলো।" },
+  ];
+  for (const img of images) {
+    contentParts.push({ type: "image_url", image_url: { url: img.dataUrl } });
+  }
+  const messages = [
+    { role: "system", content: systemPrompt },
+    ...history
+      .filter((m) => m.role !== "system")
+      .map((m) => ({
+        role: m.role === "assistant" ? "assistant" : "user",
+        content: m.content,
+      })),
+    { role: "user", content: contentParts },
+  ];
+  const ctrl = new AbortController();
+  const to = setTimeout(() => ctrl.abort(), GROQ_TIMEOUT_MS);
+  const onExternalAbort = () => ctrl.abort();
+  if (signal) signal.addEventListener("abort", onExternalAbort);
+  // Llama 4 Scout is a non-reasoning model: cap max_tokens at 1000 to stay
+  // under Groq's per-minute output-token limit for non-reasoning models.
+  const effectiveMaxTokens = Math.min(maxTokens, 1000);
+  try {
+    const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${GROQ_KEY}`,
+      },
+      body: JSON.stringify({
+        model,
+        messages,
+        temperature,
+        max_tokens: effectiveMaxTokens,
+      }),
+      signal: ctrl.signal,
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      const msg = data?.error?.message ?? `Groq Vision error ${res.status}`;
+      const err = new Error(msg) as Error & { status: number };
+      err.status = res.status;
+      throw err;
+    }
+    const choice = data?.choices?.[0];
+    const finishReason = choice?.finish_reason ?? "stop";
+    const msg = choice?.message ?? {};
+    const text = msg.content ?? "";
+    const usage = data?.usage ?? {};
+    const pt = usage.prompt_tokens ?? 0;
+    const ct = usage.completion_tokens ?? 0;
+    const total = usage.total_tokens ?? pt + ct;
+    return { text, pt, ct, total, provider: "groq", model, finishReason };
+  } catch (e) {
+    if (e instanceof Error && e.name === "AbortError") {
+      const err = new Error("Groq Vision request timed out.") as Error & { status: number };
       err.status = 504;
       throw err;
     }
@@ -1989,8 +2078,9 @@ Deno.serve(async (req: Request) => {
       }
 
       // Gemini "contents" array.
-      // Attachments: images go as inlineData parts, text files are appended
-      // to the message text. Only Gemini supports inline images.
+      // Attachments: images go as inlineData parts (Gemini Vision) and are
+      // also sent to the Groq vision model as image_url parts (see the
+      // VISION block below); text files are appended to the message text.
       interface AttachmentPayload {
         name: string;
         type: string;
@@ -2088,7 +2178,72 @@ Deno.serve(async (req: Request) => {
         });
       }
 
-      if (primaryProvider === "huggingface" && HF_TOKEN) {
+      // ---- VISION (image attachments) ----
+      // Images need a vision-capable model. The normal dispatch below would
+      // send them to the text-only primary (Groq gpt-oss-120b) or the Groq
+      // fallback — both silently drop the image (the old image_dropped path).
+      // So for image requests: try Gemini Vision first (native inlineData),
+      // then the Groq vision model (image_url parts). Never send an image to
+      // a text-only model. If BOTH vision providers fail, return a clear
+      // error instead of a text-only answer that never saw the image.
+      let visionHandled = false;
+      if (imageAttachments.length > 0) {
+        let geminiVisionErr: { status: number; message: string } | null = null;
+        let groqVisionErr: { status: number; message: string } | null = null;
+        if (GEMINI_KEY) {
+          try {
+            const vr = await callGemini(
+              GEMINI_VISION_MODEL, effectiveSystem, contents, s.temperature, s.max_tokens
+            );
+            if (!isGarbageResponse(vr)) {
+              result = vr;
+              visionHandled = true;
+            } else {
+              geminiVisionErr = { status: 502, message: "Gemini Vision returned an empty or unusable response." };
+            }
+          } catch (e) {
+            const err = e as Error & { status?: number };
+            geminiVisionErr = { status: err.status ?? 0, message: err.message };
+          }
+        } else {
+          geminiVisionErr = { status: 0, message: "GEMINI_API_KEY not configured" };
+        }
+        // Log WHY Gemini Vision failed — a vision failure must never be silent.
+        if (geminiVisionErr) {
+          console.error(`[vision] Gemini Vision failed: status=${geminiVisionErr.status} message=${geminiVisionErr.message}`);
+        }
+        if (!visionHandled && GROQ_KEY) {
+          try {
+            const vr = await callGroqVision(
+              GROQ_VISION_MODEL, groqSystemPrompt, history, enrichedMessage,
+              imageAttachments, s.temperature, s.max_tokens
+            );
+            if (!isGarbageResponse(vr)) {
+              result = vr;
+              visionHandled = true;
+            } else {
+              groqVisionErr = { status: 502, message: "Groq Vision returned an empty or unusable response." };
+            }
+          } catch (e) {
+            const err = e as Error & { status?: number };
+            groqVisionErr = { status: err.status ?? 0, message: err.message };
+            console.error(`[vision] Groq Vision failed: status=${groqVisionErr.status} message=${groqVisionErr.message}`);
+          }
+        } else if (!visionHandled && !GROQ_KEY) {
+          groqVisionErr = { status: 0, message: "GROQ_API_KEY not configured" };
+        }
+        if (!visionHandled) {
+          const gReason = geminiVisionErr ? `Gemini Vision: ${geminiVisionErr.message}` : "Gemini Vision: অনুপলব্ধ";
+          const qReason = groqVisionErr ? `Groq Vision: ${groqVisionErr.message}` : "Groq Vision: অনুপলব্ধ";
+          return json({
+            error: `ছবিটি দেখা যায়নি। ${gReason}। ${qReason}। অনুগ্রহ করে কিছুক্ষণ পরে আবার চেষ্টা করুন।`,
+          }, 502);
+        }
+      }
+
+      if (visionHandled) {
+        // Vision flow above already produced `result`; skip the normal dispatch.
+      } else if (primaryProvider === "huggingface" && HF_TOKEN) {
         try {
           result = await callHuggingFace(
             s.model, effectiveSystem,
@@ -2783,10 +2938,12 @@ Deno.serve(async (req: Request) => {
       if (scanResult.corrected) {
         replyText = scanResult.text;
       }
-      // If images were attached but the responding provider is not Gemini
-      // (Groq/OpenRouter don't support inline images), flag it so the frontend
-      // can warn the user that the image was not analyzed.
-      const imageDropped = imageAttachments.length > 0 && result.provider !== "gemini";
+      // Images are now routed to a vision-capable model (Gemini Vision, then
+      // Groq Vision) before the normal dispatch — see the VISION block above.
+      // The image is only "dropped" if the reply came from a provider that
+      // never saw it; the vision flow returns an error instead of letting
+      // that happen, so this flag is false whenever vision handled the request.
+      const imageDropped = imageAttachments.length > 0 && !visionHandled && result.provider !== "gemini";
       return json({
         reply: replyText,
         provider: result.provider,
