@@ -391,19 +391,8 @@
       }
       .btn-icon:hover { background: var(--surface-2); color: var(--ink); }
       .btn-icon.on { color: var(--accent-strong); background: var(--accent-soft); }
-      .head-brand { flex: 1; min-width: 0; display: flex; flex-direction: column; line-height: 1.25; }
+      .head-brand { flex: 1; min-width: 0; display: flex; align-items: center; line-height: 1.25; }
       .head-name { font-weight: 700; font-size: 18px; }
-      .head-brand .cur {
-        font-size: 12.5px;
-        color: var(--ink-faint);
-        font-weight: 400;
-        white-space: nowrap;
-        overflow: hidden;
-        text-overflow: ellipsis;
-      }
-      .net-dot { font-size: 12px; color: var(--ink-faint); display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
-      .net-dot::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: #35c26e; }
-      .net-dot.off::before { background: var(--danger-strong); }
 
       /* ---------- Messages ---------- */
       .messages {
@@ -735,10 +724,7 @@
           <button id="btnMenu" class="btn-icon" type="button" aria-label="চ্যাট তালিকা খুলুন"><svg class="ic" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
           <div class="head-brand">
             <span class="head-name">Rayyan</span>
-            <span class="cur" id="curTitle">নতুন চ্যাট</span>
           </div>
-          <div class="net-dot" id="netDot">সংযুক্ত</div>
-          <button id="btnVoiceHead" class="btn-icon" type="button" aria-label="ভয়েস কথোপকথন চালু বা বন্ধ করুন"><svg class="ic" width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5L6.5 9H3v6h3.5L11 19z" fill="currentColor" stroke="none"/><path d="M15 9.5a4 4 0 010 5M17.5 7a7.5 7.5 0 010 10"/></svg></button>
         </header>
 
         <div id="messages" class="messages">
@@ -1392,7 +1378,6 @@
             t.title = next;
             sb.from("chat_threads").update({ title: next }).eq("id", t.id)
               .then(function (r) { if (r.error) console.warn(r.error); });
-            if (state.currentThreadId === t.id) { $("curTitle").textContent = next; }
           }
           renderThreads();
         }
@@ -1415,7 +1400,6 @@
             state.threads.unshift(res.data);
             state.currentThreadId = res.data.id;
             renderThreads();
-            $("curTitle").textContent = res.data.title;
             return res.data.id;
           });
       }
@@ -1436,7 +1420,6 @@
       function openThread(id) {
         state.currentThreadId = id;
         var t = state.threads.filter(function (x) { return x.id === id; })[0];
-        $("curTitle").textContent = t ? (t.title || "নতুন চ্যাট") : "চ্যাট";
         renderThreads();
         sb.from("chat_messages")
           .select("id, role, content, provider, model, created_at")
@@ -1453,7 +1436,6 @@
       $("btnNew").addEventListener("click", function () {
         state.currentThreadId = null;
         state.messages = [];
-        $("curTitle").textContent = "নতুন চ্যাট";
         renderThreads();
         renderEmptyState();
         closeSidebarMobile();
@@ -1869,7 +1851,6 @@
 
       var voiceRec = null;
       function setVoiceUI() {
-        $("btnVoiceHead").classList.toggle("on", state.voiceMode);
         refreshMainBtn();
       }
       function toggleVoiceMode() {
@@ -1890,7 +1871,6 @@
         state.speaking = false;
         setVoiceUI();
       }
-      $("btnVoiceHead").addEventListener("click", toggleVoiceMode);
       function listenVoice() {
         if (!state.voiceMode || state.sending || state.speaking || voiceRec) { return; }
         var r = new SR();
@@ -2629,11 +2609,6 @@
       function setConnStatus(kind, text) {
         var cs = $("connStatus");
         if (cs) { cs.className = "conn-status " + kind; cs.textContent = text; }
-        var d = $("netDot");
-        if (d) {
-          d.textContent = kind === "ok" ? "সংযুক্ত" : kind === "bad" ? "সার্ভার পাওয়া যাচ্ছে না" : "সংযোগ পরীক্ষা হচ্ছে…";
-          d.classList.toggle("off", kind === "bad");
-        }
       }
       function scheduleProbe(ms) {
         if (probeTimer) { clearTimeout(probeTimer); }
