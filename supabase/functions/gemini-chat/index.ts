@@ -340,7 +340,10 @@ const OLLAMA_TIMEOUT_MS = 30000;
 // requests try Gemini Vision first, then Groq's vision model (Llama 4
 // Scout, OpenAI-style image_url parts). Never send images to a text-only model.
 const GEMINI_VISION_MODEL = "gemini-3.8-flash";
-const GROQ_VISION_MODEL = "meta-llama/llama-4-scout-17b-16e-instruct";
+// NOTE: meta-llama/llama-4-scout-17b-16e-instruct was tried first (v15) and
+// Groq returned "The model ... does not exist or you do not have access to
+// it." Maverick is the other Llama 4 vision model on Groq.
+const GROQ_VISION_MODEL = "meta-llama/llama-4-maverick-17b-128e-instruct";
 
 async function callGemini(
   model: string,
