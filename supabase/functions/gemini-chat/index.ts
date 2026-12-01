@@ -2619,6 +2619,15 @@ Deno.serve(async (req: Request) => {
               const citedTruncated =
                 (followUp.finishReason === "MAX_TOKENS" || followUp.finishReason === "length") &&
                 !looksComplete(citedText);
+              // Deterministic source list: the model often cites by number
+              // ([1]) without the URL, so append the searched sources to the
+              // reply text itself when it does not already carry a source
+              // list or a URL. The numbers match the [n] citations above.
+              // The frontend also receives them in the `sources` field.
+              if (tav.results.length > 0 && !/তথ্যসূত্র|https?:\/\//.test(citedText)) {
+                const srcLines = tav.results.slice(0, 5).map((r, i) => `${i + 1}. ${r.title}\n${r.url}`);
+                citedText += `\n\nতথ্যসূত্র:\n${srcLines.join("\n")}`;
+              }
               void logUsage(supabase, followUp.provider, followUp.model, "chat", followUp.pt + result.pt, followUp.ct, followUp.total + result.total, "success", null, userId, ownerLabel);
               // Also return the sources so the frontend can render them.
               const sources = tav.results.map((r) => ({ title: r.title, url: r.url }));
