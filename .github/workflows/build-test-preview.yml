@@ -1,0 +1,50 @@
+name: Build Test - Preview 01
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - build-test/preview-01
+    paths:
+      - ".github/workflows/build-test-preview.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-test-preview-01
+  cancel-in-progress: false
+
+jobs:
+  typecheck-and-build:
+    name: Typecheck and Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout branch
+        uses: actions/checkout@v4
+        with:
+          ref: build-test/preview-01
+
+      - name: Setup Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Build web app
+        run: npm run build
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rayyan-web-build-preview-01
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
