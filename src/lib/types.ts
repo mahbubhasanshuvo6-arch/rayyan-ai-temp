@@ -124,14 +124,14 @@ export interface CodeSnippet {
 
 export interface UserDocument {
   id: string;
-  user_id: string | null;
-  title: string;
+  user_id: string;
   file_name: string;
   file_type: string;
-  file_size: number;
-  chunk_count: number;
-  status: "pending" | "ready" | "failed";
-  error_message: string | null;
+  storage_path: string;
+  size_bytes: number;
+  status: string;
+  summary: string | null;
+  extracted_text: string | null;
   created_at: string;
   updated_at: string;
 }

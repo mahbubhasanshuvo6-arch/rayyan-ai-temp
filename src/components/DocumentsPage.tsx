@@ -284,17 +284,17 @@ export default function DocumentsPage() {
                     )}
                   </div>
                   <div className="flex-1 min-w-0">
-                    <div className="font-medium text-sm truncate">{doc.title}</div>
+                    <div className="font-medium text-sm truncate">{doc.file_name}</div>
                     <div className="text-xs text-slate-500 mt-0.5">
-                      {doc.file_name} · {formatBytes(doc.file_size)}
+                      {doc.file_type} · {formatBytes(doc.size_bytes)}
                     </div>
                     <div className="flex items-center gap-3 mt-2">
                       {doc.status === "ready" && (
                         <span className="inline-flex items-center gap-1 text-xs text-emerald-400">
-                          <CheckCircle2 className="w-3 h-3" /> Ready · {doc.chunk_count} chunks
+                          <CheckCircle2 className="w-3 h-3" /> Ready
                         </span>
                       )}
-                      {doc.status === "pending" && (
+                      {(doc.status === "pending" || doc.status === "uploaded") && (
                         <span className="inline-flex items-center gap-1 text-xs text-amber-400">
                           <Loader2 className="w-3 h-3 animate-spin" /> Processing...
                         </span>
@@ -308,9 +308,9 @@ export default function DocumentsPage() {
                         {new Date(doc.created_at).toLocaleDateString()}
                       </span>
                     </div>
-                    {doc.status === "failed" && doc.error_message && (
-                      <p className="text-xs text-rose-300/80 mt-2 bg-rose-950/30 rounded-lg px-3 py-2">
-                        {doc.error_message}
+                    {doc.summary && (
+                      <p className="text-xs text-slate-400 mt-2">
+                        {doc.summary}
                       </p>
                     )}
                   </div>
