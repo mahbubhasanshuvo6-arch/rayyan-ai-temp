@@ -1866,6 +1866,15 @@ Deno.serve(async (req: Request) => {
       // Build a tool-aware system prompt.
       let effectiveSystem = s.system_prompt;
 
+      // Current date (Asia/Dhaka): the model otherwise has no reliable
+      // "today", so it cannot tell fresh search results from stale ones
+      // (e.g. answering a "today's weather" question with last week's
+      // data). Inject the date so the model can date its web_search
+      // queries, reject clearly older results as stale, and label answers
+      // with the right date.
+      const todayIso = new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Dhaka" });
+      effectiveSystem += `\n\nCURRENT DATE: Today is ${todayIso} (Asia/Dhaka). When the user asks about "today", "latest", or recent events, treat this as the current date; prefer search results dated on or near this date and reject clearly older results as stale. Include the current date in web_search queries when the question is about current information.`;
+
       // ---- Phase 1: Cybersecurity instruction set ----
       // Injected into the shared effectiveSystem so BOTH Gemini and Groq
       // receive identical cybersecurity instructions.
