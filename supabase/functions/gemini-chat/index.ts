@@ -709,6 +709,21 @@ async function* streamGemini(
   }
 }
 
+// Detect questions that likely need live/current information (today's news,
+// current weather/prices, recent events). Such questions skip streaming and
+// use the non-streaming path, where the model sees the web_search tool
+// instructions and can trigger a Tavily search. Stream mode strips those
+// instructions, so without this routing a "today" question would be answered
+// from training data instead of searched. A false positive only costs
+// streaming (the reply arrives whole instead of incrementally); a false
+// negative is answered from training data under the usual honesty rules.
+function needsLiveInfo(message: string): boolean {
+  const m = (message ?? "").toLowerCase();
+  const bn = /(আজ|আজকে|আজকের|এখন|এখনকার|সাম্প্রতিক|সর্বশেষ|খবর|সংবাদ|লাইভ|বর্তমান|এই মুহূর্তে|এই সপ্তাহে|এই মাসে|গতকাল|আপডেট|হালনাগাদ|আবহাওয়া|২০২৬)/;
+  const en = /\b(today|latest|current|recent|news|breaking|live|update|this week|this month|2026)\b/;
+  return bn.test(m) || en.test(m);
+}
+
 // Remove the tool-instruction block from a system prompt. Stream mode
 // disables tool flows (web search, save_memory, etc.) because a tool block
 // cannot be acted on mid-stream; those flows stay on the non-streaming path.
@@ -2052,10 +2067,12 @@ Deno.serve(async (req: Request) => {
       // ---- STREAM MODE (opt-in via body.stream === true) ----
       // Returns an SSE stream instead of a single JSON reply. Only plain
       // text chat with a Groq or Gemini primary; attachments, other
-      // primaries and tool flows fall through to the non-streaming path.
+      // primaries, tool flows and likely-live-info questions fall through
+      // to the non-streaming path (live-info questions need the web_search
+      // tool, which stream mode strips — see needsLiveInfo).
       const streamRequested = body.stream === true;
       const hasAttachments = Array.isArray(body.attachments) && body.attachments.length > 0;
-      if (streamRequested && !hasAttachments && (primaryProvider === "groq" || primaryProvider === "gemini")) {
+      if (streamRequested && !hasAttachments && (primaryProvider === "groq" || primaryProvider === "gemini") && !needsLiveInfo(message)) {
         return await handleChatStream({
           s, effectiveSystem, contents, history, enrichedMessage,
           groqSystemPrompt, primaryProvider,
