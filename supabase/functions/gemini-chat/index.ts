@@ -488,6 +488,441 @@ async function callGroq(
   }
 }
 
+// ---------- Streaming support (SSE) ----------
+// Opt-in via body.stream === true. The handler builds an SSE response from
+// these async generators. Each generator yields text deltas as they arrive
+// from the provider, plus a final empty chunk carrying usage/finish metadata.
+// An error thrown BEFORE the first content chunk lets the handler fall back
+// to the next provider (or return a normal JSON error). An error thrown
+// AFTER streaming started is surfaced as an SSE {"error": ...} event.
+
+type StreamChunk = {
+  delta: string;
+  provider: string;
+  model: string;
+  finishReason?: string;
+  usage?: { pt: number; ct: number; total: number };
+};
+
+// Parse a provider SSE response body into raw `data:` payload strings.
+// Handles multi-byte UTF-8 split across chunks and partial lines.
+async function* parseSSE(res: Response): AsyncGenerator<string> {
+  const reader = res.body!.getReader();
+  const decoder = new TextDecoder();
+  let buf = "";
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      let idx: number;
+      while ((idx = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, idx).trim();
+        buf = buf.slice(idx + 1);
+        if (line.startsWith("data:")) yield line.slice(5).trim();
+      }
+    }
+    buf += decoder.decode();
+    const tail = buf.trim();
+    if (tail.startsWith("data:")) yield tail.slice(5).trim();
+  } finally {
+    try { await reader.cancel(); } catch { /* ignore */ }
+    try { reader.releaseLock(); } catch { /* ignore */ }
+  }
+}
+
+// Stream a Groq chat completion (OpenAI-compatible SSE).
+async function* streamGroq(
+  model: string,
+  systemPrompt: string,
+  history: Array<{ role: string; content: string }>,
+  temperature: number,
+  maxTokens: number,
+  signal?: AbortSignal
+): AsyncGenerator<StreamChunk> {
+  const messages = [
+    { role: "system", content: systemPrompt },
+    ...history
+      .filter((m) => m.role !== "system")
+      .map((m) => ({
+        role: m.role === "assistant" ? "assistant" : "user",
+        content: m.content,
+      })),
+  ];
+  const ctrl = new AbortController();
+  const to = setTimeout(() => ctrl.abort(), GROQ_TIMEOUT_MS);
+  const onExternalAbort = () => ctrl.abort();
+  if (signal) signal.addEventListener("abort", onExternalAbort);
+  // Same model rules as callGroq (reasoning models need reasoning_effort,
+  // non-reasoning models cap max_tokens at 1000).
+  const isReasoningModel = model.includes("gpt-oss");
+  const effectiveMaxTokens = isReasoningModel
+    ? Math.max(maxTokens, 4096)
+    : Math.min(maxTokens, 1000);
+  const requestBody: Record<string, unknown> = {
+    model,
+    messages,
+    temperature,
+    max_tokens: effectiveMaxTokens,
+    stream: true,
+    stream_options: { include_usage: true },
+  };
+  if (isReasoningModel) {
+    requestBody.reasoning_effort = "low";
+  }
+  try {
+    const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${GROQ_KEY}`,
+      },
+      body: JSON.stringify(requestBody),
+      signal: ctrl.signal,
+    });
+    if (!res.ok) {
+      const data = await res.json().catch(() => null);
+      const msg = data?.error?.message ?? `Groq error ${res.status}`;
+      const err = new Error(msg) as Error & { status: number };
+      err.status = res.status;
+      throw err;
+    }
+    let finishReason: string | undefined;
+    let usage: { pt: number; ct: number; total: number } | undefined;
+    for await (const payload of parseSSE(res)) {
+      if (payload === "[DONE]") break;
+      let data: any;
+      try { data = JSON.parse(payload); } catch { continue; }
+      if (data?.error) {
+        const err = new Error(data.error.message ?? "Groq stream error") as Error & { status: number };
+        err.status = data.error.code ?? 500;
+        throw err;
+      }
+      const choice = data?.choices?.[0];
+      if (choice?.finish_reason) finishReason = choice.finish_reason;
+      // Only content deltas are shown; reasoning_content is internal.
+      const delta: string = choice?.delta?.content ?? "";
+      if (delta) {
+        yield { delta, provider: "groq", model, finishReason };
+      }
+      if (data?.usage) {
+        usage = {
+          pt: data.usage.prompt_tokens ?? 0,
+          ct: data.usage.completion_tokens ?? 0,
+          total: data.usage.total_tokens ?? 0,
+        };
+      }
+    }
+    yield { delta: "", provider: "groq", model, finishReason: finishReason ?? "stop", usage };
+  } catch (e) {
+    if (e instanceof Error && e.name === "AbortError") {
+      const err = new Error("Groq request timed out.") as Error & { status: number };
+      err.status = 504;
+      throw err;
+    }
+    throw e;
+  } finally {
+    clearTimeout(to);
+    if (signal) signal.removeEventListener("abort", onExternalAbort);
+    ctrl.abort();
+  }
+}
+
+// Stream a Gemini generation (streamGenerateContent, alt=sse).
+async function* streamGemini(
+  model: string,
+  systemPrompt: string,
+  contents: Array<{ role: string; parts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }> }>,
+  temperature: number,
+  maxTokens: number,
+  signal?: AbortSignal
+): AsyncGenerator<StreamChunk> {
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+    model
+  )}:streamGenerateContent?alt=sse&key=${GEMINI_KEY}`;
+  const hasImages = contents.some((c) =>
+    c.parts.some((p) => "inlineData" in p)
+  );
+  const timeoutMs = hasImages ? GEMINI_IMAGE_TIMEOUT_MS : GEMINI_TIMEOUT_MS;
+  const ctrl = new AbortController();
+  const to = setTimeout(() => ctrl.abort(), timeoutMs);
+  const onExternalAbort = () => ctrl.abort();
+  if (signal) signal.addEventListener("abort", onExternalAbort);
+  try {
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        contents,
+        systemInstruction: { parts: [{ text: systemPrompt }] },
+        generationConfig: { temperature, maxOutputTokens: maxTokens },
+      }),
+      signal: ctrl.signal,
+    });
+    if (!res.ok) {
+      const data = await res.json().catch(() => null);
+      const msg = data?.error?.message ?? `Gemini error ${res.status}`;
+      const err = new Error(msg) as Error & { status: number };
+      err.status = res.status;
+      throw err;
+    }
+    let finishReason: string | undefined;
+    let usage: { pt: number; ct: number; total: number } | undefined;
+    for await (const payload of parseSSE(res)) {
+      let data: any;
+      try { data = JSON.parse(payload); } catch { continue; }
+      if (data?.error) {
+        const err = new Error(data.error.message ?? "Gemini stream error") as Error & { status: number };
+        err.status = data.error.code ?? 500;
+        throw err;
+      }
+      const cand = data?.candidates?.[0];
+      if (cand?.finishReason) finishReason = cand.finishReason;
+      const text =
+        cand?.content?.parts
+          ?.map((p: { text?: string }) => p.text ?? "")
+          .join("") ?? "";
+      if (text) {
+        yield { delta: text, provider: "gemini", model, finishReason };
+      }
+      const um = data?.usageMetadata;
+      if (um) {
+        usage = {
+          pt: um.promptTokenCount ?? 0,
+          ct: um.candidatesTokenCount ?? 0,
+          total: um.totalTokenCount ?? 0,
+        };
+      }
+    }
+    yield { delta: "", provider: "gemini", model, finishReason: finishReason ?? "STOP", usage };
+  } catch (e) {
+    if (e instanceof Error && e.name === "AbortError") {
+      const err = new Error(`Gemini request timed out (${timeoutMs / 1000}s${hasImages ? " with images" : ""}).`) as Error & { status: number };
+      err.status = 504;
+      throw err;
+    }
+    throw e;
+  } finally {
+    clearTimeout(to);
+    if (signal) signal.removeEventListener("abort", onExternalAbort);
+    ctrl.abort();
+  }
+}
+
+// Remove the tool-instruction block from a system prompt. Stream mode
+// disables tool flows (web search, save_memory, etc.) because a tool block
+// cannot be acted on mid-stream; those flows stay on the non-streaming path.
+function stripToolInstructions(sys: string): string {
+  let out = sys.replace(
+    /\n\nAvailable tools \(use by emitting ONLY the tool block as your reply\):[\s\S]*?do it themselves\./,
+    ""
+  );
+  out = out.replace(
+    /\n\nYou do not have any external tools enabled\. If asked to perform an action, explain how the user can do it themselves rather than pretending you did it\./,
+    ""
+  );
+  return out;
+}
+
+type ChatStreamContext = {
+  s: ChatSettings;
+  effectiveSystem: string;
+  contents: Array<{ role: string; parts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }> }>;
+  history: Array<{ role: string; content: string }>;
+  enrichedMessage: string;
+  groqSystemPrompt: string;
+  primaryProvider: string;
+};
+
+// Serve a chat request as an SSE stream. Tries providers in the same order
+// as the non-streaming fallback chain, committing to the first one that
+// produces a real text chunk. If every attempt fails before the first chunk,
+// returns the same JSON error the non-streaming path would return, so the
+// client sees either text/event-stream or application/json — never a broken
+// half-stream.
+async function handleChatStream(ctx: ChatStreamContext): Promise<Response> {
+  const { s, effectiveSystem, contents, history, enrichedMessage, groqSystemPrompt, primaryProvider } = ctx;
+  const streamSystem = stripToolInstructions(effectiveSystem);
+  const streamAbort = new AbortController();
+  const groqHistory = [...history, { role: "user", content: enrichedMessage }];
+
+  type Attempt = { name: string; gen: () => AsyncGenerator<StreamChunk> };
+  const attempts: Attempt[] = [];
+  if (primaryProvider === "groq") {
+    if (GROQ_KEY && Date.now() >= groqCooldownUntil) {
+      attempts.push({
+        name: "groq",
+        gen: () => streamGroq(s.model, streamSystem, groqHistory, s.temperature, s.max_tokens, streamAbort.signal),
+      });
+    }
+    // Gemini fallback mirrors step 2a (hardcoded gemini-3.8-flash).
+    if (GEMINI_KEY && Date.now() >= geminiCooldownUntil) {
+      attempts.push({
+        name: "gemini",
+        gen: () => streamGemini("gemini-3.8-flash", streamSystem, contents, s.temperature, s.max_tokens, streamAbort.signal),
+      });
+    }
+  } else {
+    // Gemini primary (with the daily-quota cooldown).
+    if (GEMINI_KEY && Date.now() >= geminiCooldownUntil) {
+      attempts.push({
+        name: "gemini",
+        gen: () => streamGemini(s.model, streamSystem, contents, s.temperature, s.max_tokens, streamAbort.signal),
+      });
+    }
+    // Groq fallback mirrors step 2 (fallback model, then qwen).
+    if (s.fallback_enabled && s.fallback_provider === "groq" && GROQ_KEY && Date.now() >= groqCooldownUntil) {
+      const fbModels = s.fallback_model === "qwen/qwen3.8-27b"
+        ? [s.fallback_model]
+        : [s.fallback_model, "qwen/qwen3.8-27b"];
+      for (const m of fbModels) {
+        attempts.push({
+          name: "groq",
+          gen: () => streamGroq(m, groqSystemPrompt, groqHistory, s.temperature, s.max_tokens, streamAbort.signal),
+        });
+      }
+    }
+  }
+
+  if (attempts.length === 0) {
+    if (primaryProvider === "groq" && !GROQ_KEY) {
+      return json(
+        { error: "Groq API কী কনফিগার করা নেই। একজন অ্যাডমিনকে অবশ্যই GROQ_API_KEY সিক্রেট হিসেবে যোগ করতে হবে। অথবা প্রোভাইডার পরিবর্তন করে Gemini নির্বাচন করুন।" },
+        503
+      );
+    }
+    if (primaryProvider === "gemini" && !GEMINI_KEY) {
+      return json(
+        { error: "The AI provider key is not configured. An admin must add GEMINI_API_KEY (and optionally GROQ_API_KEY) in the project secrets." },
+        503
+      );
+    }
+    return json({ error: "সবগুলো AI প্রোভাইডার এই মুহূর্তে ব্যস্ত বা রেট-লিমিটে আছে। অনুগ্রহ করে ১-২ মিনিট পরে আবার চেষ্টা করুন।" }, 503);
+  }
+
+  // Try each attempt until one yields a real (non-empty) first chunk.
+  let activeGen: AsyncGenerator<StreamChunk> | null = null;
+  let firstChunk: StreamChunk | null = null;
+  let lastErr: { status: number; message: string } | null = null;
+  let fallbackAttempted = false;
+  for (let i = 0; i < attempts.length; i++) {
+    const att = attempts[i];
+    const gen = att.gen();
+    try {
+      const r = await gen.next();
+      if (!r.done && r.value.delta) {
+        activeGen = gen;
+        firstChunk = r.value;
+        if (i > 0) fallbackAttempted = true;
+        break;
+      }
+      // Generator ended (or its first chunk was the empty final chunk) with
+      // no content — an empty reply; treat as a failed attempt.
+      lastErr = { status: 502, message: `${att.name} returned an empty response.` };
+      try { await gen.return(undefined); } catch { /* ignore */ }
+      if (!isRetryable(lastErr.status, lastErr.message)) break;
+      if (i > 0) fallbackAttempted = true;
+      continue;
+    } catch (e) {
+      const err = e as Error & { status?: number };
+      lastErr = { status: err.status ?? 0, message: err.message };
+      try { await gen.return(undefined); } catch { /* ignore */ }
+      if (!isRetryable(lastErr.status, lastErr.message)) break;
+      if (i > 0) fallbackAttempted = true;
+      continue;
+    }
+  }
+
+  if (!activeGen || !firstChunk) {
+    const status = lastErr?.status || 503;
+    const friendly = friendlyError(status, lastErr?.message ?? "", fallbackAttempted);
+    return json({ error: friendly }, status >= 400 && status < 600 ? status : 503);
+  }
+
+  // Stream the committed attempt to the client as SSE.
+  const enc = new TextEncoder();
+  const gen = activeGen;
+  const first = firstChunk;
+  const provider = first.provider;
+  const model = first.model;
+  const stream = new ReadableStream<Uint8Array>({
+    async start(controller) {
+      const send = (obj: unknown) => {
+        if (controller.desiredSize === null) return;
+        controller.enqueue(enc.encode(`data: ${JSON.stringify(obj)}\n\n`));
+      };
+      let fullText = "";
+      let pt = 0;
+      let ct = 0;
+      let total = 0;
+      let finishReason: string | undefined = first.finishReason;
+      try {
+        fullText += first.delta;
+        send({ delta: first.delta });
+        if (first.usage) { pt = first.usage.pt; ct = first.usage.ct; total = first.usage.total; }
+        while (true) {
+          const r = await gen.next();
+          if (r.done) break;
+          const c = r.value;
+          if (c.delta) { fullText += c.delta; send({ delta: c.delta }); }
+          if (c.finishReason) finishReason = c.finishReason;
+          if (c.usage) { pt = c.usage.pt; ct = c.usage.ct; total = c.usage.total; }
+        }
+        // Truncation continuation (same rule as the non-streaming path).
+        for (let cont = 0; cont < MAX_CONTINUATIONS; cont++) {
+          const isMax = finishReason === "MAX_TOKENS" || finishReason === "length";
+          if (!isMax) break;
+          if (looksComplete(fullText)) break;
+          try {
+            let contRes: ProviderResult;
+            if (provider === "gemini") {
+              contRes = await continueGemini(model, streamSystem, contents as Array<{ role: string; parts: Array<{ text: string }> }>, fullText, s.temperature, s.max_tokens);
+            } else {
+              contRes = await continueGroq(model, streamSystem, groqHistory, fullText, s.temperature, s.max_tokens);
+            }
+            if (!contRes.text) break;
+            fullText += contRes.text;
+            send({ delta: contRes.text });
+            pt += contRes.pt;
+            ct += contRes.ct;
+            total += contRes.total;
+            finishReason = contRes.finishReason;
+          } catch {
+            break;
+          }
+        }
+        const isMaxFinal = finishReason === "MAX_TOKENS" || finishReason === "length";
+        send({
+          done: true,
+          provider,
+          model,
+          usage: { pt, ct, total, cost: estimateCost(model, pt, ct) },
+          truncated: isMaxFinal && !looksComplete(fullText),
+        });
+      } catch (e) {
+        const err = e as Error & { status?: number };
+        send({ error: friendlyError(err.status ?? 503, err.message, fallbackAttempted) });
+      } finally {
+        try { await gen.return(undefined); } catch { /* ignore */ }
+        try { controller.close(); } catch { /* ignore */ }
+      }
+    },
+    cancel() {
+      streamAbort.abort();
+    },
+  });
+  return new Response(stream, {
+    status: 200,
+    headers: {
+      ...corsHeaders,
+      "Content-Type": "text/event-stream",
+      "Cache-Control": "no-cache",
+      "Connection": "keep-alive",
+      "X-Accel-Buffering": "no",
+    },
+  });
+}
+
 // ---------- Provider call: OpenRouter (OpenAI-compatible, free-model router) ----------
 // Third fallback after Gemini and Groq. Uses the "openrouter/free" model which
 // routes to whatever free model is available. The API key is sent server-side
@@ -1613,6 +2048,19 @@ Deno.serve(async (req: Request) => {
       let fallbackAttempted = false;
 
       const primaryProvider = s.provider ?? "gemini";
+
+      // ---- STREAM MODE (opt-in via body.stream === true) ----
+      // Returns an SSE stream instead of a single JSON reply. Only plain
+      // text chat with a Groq or Gemini primary; attachments, other
+      // primaries and tool flows fall through to the non-streaming path.
+      const streamRequested = body.stream === true;
+      const hasAttachments = Array.isArray(body.attachments) && body.attachments.length > 0;
+      if (streamRequested && !hasAttachments && (primaryProvider === "groq" || primaryProvider === "gemini")) {
+        return await handleChatStream({
+          s, effectiveSystem, contents, history, enrichedMessage,
+          groqSystemPrompt, primaryProvider,
+        });
+      }
 
       if (primaryProvider === "huggingface" && HF_TOKEN) {
         try {
