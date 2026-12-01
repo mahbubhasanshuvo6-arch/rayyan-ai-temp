@@ -136,24 +136,45 @@ export default function ChatPage() {
     return parts.join("\n");
   })();
 
-  // Load threads.
+  // Load threads. The live schema keys threads by user_id (RLS enforces it),
+  // so history is only available when logged in; anonymous chats stay local-only.
   const loadThreads = useCallback(async () => {
+    if (!session) {
+      setThreads([]);
+      return;
+    }
     const { data } = await supabase
       .from("chat_threads")
-      .select("*")
-      .or(`owner_label.eq.${ownerLabel}`)
+      .select("id, title, updated_at, created_at")
+      .eq("is_archived", false)
       .order("updated_at", { ascending: false });
     if (data) setThreads(data as ChatThread[]);
-  }, [ownerLabel]);
+  }, [session]);
 
   useEffect(() => {
     loadThreads();
   }, [loadThreads]);
 
+  // Messages of local-only threads (anonymous, no DB row) live only in memory.
+  const localThreadMessages = useRef<Record<string, ChatMessage[]>>({});
+
+  // Keep the local cache in sync while chatting on a local-only thread.
+  useEffect(() => {
+    if (activeThread && !activeThread.user_id) {
+      localThreadMessages.current[activeThread.id] = messages;
+    }
+  }, [messages, activeThread]);
+
   // Load messages when thread changes.
   useEffect(() => {
     if (!activeThread) {
       setMessages([]);
+      return;
+    }
+    // Local-only thread (anonymous): restore from the in-memory cache,
+    // never query the DB for a thread that does not exist there.
+    if (!activeThread.user_id) {
+      setMessages(localThreadMessages.current[activeThread.id] ?? []);
       return;
     }
     supabase
@@ -270,21 +291,37 @@ export default function ChatPage() {
     const userText = input.trim();
     setInput("");
 
-    // Create thread if needed.
+    // Create thread if needed. Logged-in users get a DB-backed thread
+    // (user_id is required by the live schema + RLS); anonymous users get a
+    // local-only thread — the chat still works, but history is not saved.
     if (!thread) {
-      const { data, error: te } = await supabase
-        .from("chat_threads")
-        .insert({ owner_label: ownerLabel, title: "New conversation" })
-        .select()
-        .maybeSingle();
-      if (te || !data) {
-        setError(te?.message ?? "Could not start a new conversation.");
-        setSending(false);
-        return;
+      if (session) {
+        const { data, error: te } = await supabase
+          .from("chat_threads")
+          .insert({ user_id: session.user.id, title: "New conversation", language: "bn" })
+          .select()
+          .maybeSingle();
+        if (te || !data) {
+          setError(te?.message ?? "Could not start a new conversation.");
+          setSending(false);
+          return;
+        }
+        thread = data as ChatThread;
+        setActiveThread(thread);
+        loadThreads();
+      } else {
+        thread = {
+          id: crypto.randomUUID(),
+          user_id: null,
+          title: "New conversation",
+          language: null,
+          model_provider: null,
+          is_archived: false,
+          created_at: new Date().toISOString(),
+          updated_at: new Date().toISOString(),
+        } as ChatThread;
+        setActiveThread(thread);
       }
-      thread = data as ChatThread;
-      setActiveThread(thread);
-      loadThreads();
     }
 
     // Build display text that includes attachment names for the chat bubble.
@@ -313,12 +350,15 @@ export default function ChatPage() {
       created_at: new Date().toISOString(),
     };
     setMessages((prev) => [...prev, userMsg]);
-    await supabase.from("chat_messages").insert({
-      thread_id: thread.id,
-      role: "user",
-      content: userText,
-      attachments: historyAttachments.length > 0 ? historyAttachments : null,
-    });
+    if (session && thread.user_id) {
+      await supabase.from("chat_messages").insert({
+        thread_id: thread.id,
+        user_id: session.user.id,
+        role: "user",
+        content: userText,
+        status: "complete",
+      });
+    }
 
     // Build history for Gemini.
     const history = [...messages, userMsg].map((m) => ({
@@ -327,21 +367,25 @@ export default function ChatPage() {
     }));
 
     // Fetch user's persistent memory to inject into the AI context.
-    // Scoped by owner_label via RLS — only this user's entries are returned.
+    // Logged-in users only: the live `memories` table is keyed by user_id
+    // and RLS-enforced, so anonymous users have no persistent memory.
     // Failures are non-fatal: chat proceeds without memory.
     let memoryStrings: string[] = [];
-    try {
-      const { data: memData, error: memErr } = await supabase
-        .from("memory_entries")
-        .select("content")
-        .or(`owner_label.eq.${ownerLabel}`)
-        .order("created_at", { ascending: false })
-        .limit(8);
-      if (!memErr && memData && memData.length > 0) {
-        memoryStrings = memData.map((m: { content: string }) => m.content).filter(Boolean);
+    if (session) {
+      try {
+        const { data: memData, error: memErr } = await supabase
+          .from("memories")
+          .select("content")
+          .eq("user_id", session.user.id)
+          .eq("is_active", true)
+          .order("created_at", { ascending: false })
+          .limit(8);
+        if (!memErr && memData && memData.length > 0) {
+          memoryStrings = memData.map((m: { content: string }) => m.content).filter(Boolean);
+        }
+      } catch {
+        // Memory retrieval failed — proceed without memory (safe fallback).
       }
-    } catch {
-      // Memory retrieval failed — proceed without memory (safe fallback).
     }
 
     try {
@@ -422,11 +466,14 @@ export default function ChatPage() {
           created_at: new Date().toISOString(),
         };
         setMessages((prev) => [...prev, assistantMsg]);
-        await supabase.from("chat_messages").insert({
-          thread_id: thread.id,
-          role: "assistant",
-          content: card,
-        });
+        if (session && thread.user_id) {
+          await supabase.from("chat_messages").insert({
+            thread_id: thread.id,
+            user_id: session.user.id,
+            role: "assistant",
+            content: card,
+          });
+        }
         setSending(false);
         return;
       }
@@ -451,11 +498,17 @@ export default function ChatPage() {
         created_at: new Date().toISOString(),
       };
       setMessages((prev) => [...prev, assistantMsg]);
-      await supabase.from("chat_messages").insert({
-        thread_id: thread.id,
-        role: "assistant",
-        content: reply,
-      });
+      if (session && thread.user_id) {
+        await supabase.from("chat_messages").insert({
+          thread_id: thread.id,
+          user_id: session.user.id,
+          role: "assistant",
+          content: reply,
+          provider: (data.provider === "gemini" || data.provider === "groq") ? data.provider : null,
+          model: typeof data.model === "string" ? data.model : null,
+          status: "complete",
+        });
+      }
 
       if (settings.voice_enabled && (voiceRepliesOn || conversationModeRef.current)) {
         speak(reply);
@@ -502,11 +555,14 @@ export default function ChatPage() {
           created_at: new Date().toISOString(),
         };
         setMessages((prev) => [...prev, assistantMsg]);
-        await supabase.from("chat_messages").insert({
-          thread_id: pendingTool.threadId,
-          role: "assistant",
-          content: card,
-        });
+        if (session && activeThread?.id === pendingTool.threadId && activeThread.user_id) {
+          await supabase.from("chat_messages").insert({
+            thread_id: pendingTool.threadId,
+            user_id: session.user.id,
+            role: "assistant",
+            content: card,
+          });
+        }
       } else if (data.reply) {
         const assistantMsg: ChatMessage = {
           id: crypto.randomUUID(),
@@ -516,11 +572,17 @@ export default function ChatPage() {
           created_at: new Date().toISOString(),
         };
         setMessages((prev) => [...prev, assistantMsg]);
-        await supabase.from("chat_messages").insert({
-          thread_id: pendingTool.threadId,
-          role: "assistant",
-          content: data.reply,
-        });
+        if (session && activeThread?.id === pendingTool.threadId && activeThread.user_id) {
+          await supabase.from("chat_messages").insert({
+            thread_id: pendingTool.threadId,
+            user_id: session.user.id,
+            role: "assistant",
+            content: data.reply,
+            provider: (data.provider === "gemini" || data.provider === "groq") ? data.provider : null,
+            model: typeof data.model === "string" ? data.model : null,
+            status: "complete",
+          });
+        }
       }
     } catch (e) {
       setError(e instanceof Error ? e.message : "নেটওয়ার্ক ত্রুটি। অনুগ্রহ করে আবার চেষ্টা করুন।");

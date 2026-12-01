@@ -28,8 +28,10 @@ export interface AppSettings {
 export interface ChatThread {
   id: string;
   user_id: string | null;
-  owner_label: string | null;
   title: string;
+  language: string | null;
+  model_provider: string | null;
+  is_archived: boolean;
   created_at: string;
   updated_at: string;
 }
@@ -44,8 +46,12 @@ export interface ChatMessageAttachment {
 export interface ChatMessage {
   id: string;
   thread_id: string;
+  user_id?: string | null;
   role: "user" | "assistant" | "system";
   content: string;
+  provider?: string | null;
+  model?: string | null;
+  status?: string | null;
   sources?: Array<{ title: string; url: string }> | null;
   attachments?: ChatMessageAttachment[] | null;
   created_at: string;
@@ -54,16 +60,15 @@ export interface ChatMessage {
 export interface MemoryEntry {
   id: string;
   user_id: string | null;
-  owner_label: string | null;
-  thread_id: string | null;
+  kind: string | null;
   content: string;
+  is_active: boolean;
   created_at: string;
 }
 
 export interface KnowledgeEntry {
   id: string;
   user_id: string | null;
-  owner_label: string | null;
   thread_id: string | null;
   title: string;
   content: string;
@@ -82,7 +87,6 @@ export interface KnowledgeEntry {
 export interface LearningGoal {
   id: string;
   user_id: string | null;
-  owner_label: string | null;
   goal: string;
   category: string;
   skill_level: string;
@@ -94,7 +98,6 @@ export interface LearningGoal {
 export interface LearningProgress {
   id: string;
   user_id: string | null;
-  owner_label: string | null;
   goal_id: string | null;
   lesson_id: string;
   lesson_title: string | null;
@@ -109,7 +112,6 @@ export interface LearningProgress {
 export interface CodeSnippet {
   id: string;
   user_id: string | null;
-  owner_label: string | null;
   title: string;
   language: string;
   code: string;
@@ -123,7 +125,6 @@ export interface CodeSnippet {
 export interface UserDocument {
   id: string;
   user_id: string | null;
-  owner_label: string | null;
   title: string;
   file_name: string;
   file_type: string;
@@ -138,7 +139,6 @@ export interface UserDocument {
 export interface Project {
   id: string;
   user_id: string | null;
-  owner_label: string | null;
   name: string;
   description: string | null;
   prompt: string;
@@ -151,6 +151,7 @@ export interface Project {
 export interface GeneratedFile {
   id: string;
   project_id: string;
+  user_id: string | null;
   path: string;
   language: string;
   content: string;
@@ -169,7 +170,6 @@ export interface UsageLog {
   status: "success" | "error";
   error_message: string | null;
   user_id: string | null;
-  owner_label: string | null;
   created_at: string;
 }
 

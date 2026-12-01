@@ -35,13 +35,16 @@ export default function BuilderPage() {
   const ownerLabel = getOrCreateOwnerLabel();
 
   const loadProjects = useCallback(async () => {
+    if (!session) {
+      setProjects([]);
+      return;
+    }
     const { data } = await supabase
       .from("projects")
       .select("*")
-      .eq("owner_label", ownerLabel)
       .order("created_at", { ascending: false });
     if (data) setProjects(data as Project[]);
-  }, [ownerLabel]);
+  }, [session]);
 
   useEffect(() => {
     loadProjects();
@@ -49,7 +52,7 @@ export default function BuilderPage() {
 
   const loadFiles = async (project: Project) => {
     const { data } = await supabase
-      .from("generated_files")
+      .from("project_files")
       .select("*")
       .eq("project_id", project.id)
       .order("path", { ascending: true });
@@ -107,13 +110,19 @@ export default function BuilderPage() {
         return;
       }
 
+      if (!session) {
+        setError("Please log in to save the project.");
+        setBuilding(false);
+        return;
+      }
+
       const { data: proj } = await supabase
         .from("projects")
         .insert({
-          owner_label: ownerLabel,
+          user_id: session.user.id,
           name: data.name ?? "Untitled App",
+          project_type: "web",
           description: data.description ?? "",
-          prompt: prompt.trim(),
           status: "ready",
         })
         .select()
@@ -122,11 +131,12 @@ export default function BuilderPage() {
       if (proj && data.files?.length) {
         const inserts = data.files.map((f: { path: string; language: string; content: string }) => ({
           project_id: (proj as Project).id,
+          user_id: session.user.id,
           path: f.path,
           language: f.language,
           content: f.content,
         }));
-        await supabase.from("generated_files").insert(inserts);
+        await supabase.from("project_files").insert(inserts);
         selectProject(proj as Project);
       }
       setPrompt("");
