@@ -1,5 +1,10 @@
 import { useEffect, useState } from "react";
-import { supabase, EDGE_URL, clearRecoveryCallback } from "@/lib/supabase";
+import { supabase, EDGE_URL, clearRecoveryCallback, isRecoveryCallback } from "@/lib/supabase";
+import {
+  login as sessionLogin,
+  getAccessToken,
+  REFRESH_TOKEN_PLACEHOLDER,
+} from "@/lib/session";
 import { useSettings, accentMap } from "@/lib/useSettings";
 import type { AuthState } from "@/lib/useAuth";
 import { navigate } from "@/lib/router";
@@ -89,12 +94,14 @@ export default function AdminAuth({
       .catch(() => setSetupRequired(false));
   }, [recoveryMode]);
 
-  // Recovery mode: wait for the Supabase client to establish a session from
-  // the recovery callback URL. With detectSessionInUrl + PKCE flow, the
-  // client's async _initialize() exchanges the ?code=XXXX parameter and fires
-  // SIGNED_IN. We do NOT call exchangeCodeForSession ourselves — the SDK does
-  // it during initialization, and calling it again would fail (code already
-  // consumed). We listen for SIGNED_IN / PASSWORD_RECOVERY / INITIAL_SESSION.
+  // Recovery mode: establish a session from the recovery callback URL.
+  // With detectSessionInUrl now FALSE (backend-managed session), the SDK no
+  // longer auto-exchanges the ?code= parameter during initialization, so we
+  // call exchangeCodeForSession() explicitly here. The exchanged session is
+  // RAM-only (in-memory storage); it is NOT backed by a backend session, so
+  // after a password reset the user logs in with the new password next time
+  // (which creates a backend session). We listen for SIGNED_IN /
+  // PASSWORD_RECOVERY / INITIAL_SESSION.
   useEffect(() => {
     if (mode !== "reset") return;
 
@@ -113,6 +120,21 @@ export default function AdminAuth({
       settled = true;
       setResetState("ready");
     };
+
+    // Explicitly exchange the PKCE code (the SDK no longer does it
+    // automatically). If the URL has no code, this is a no-op error and the
+    // getSession / onAuthStateChange paths below still run.
+    if (isRecoveryCallback()) {
+      const code = new URLSearchParams(window.location.search).get("code") ?? "";
+      if (code) {
+        supabase.auth.exchangeCodeForSession(code).then(({ data, error }) => {
+          if (settled) return;
+          if (!error && data.session) {
+            markReady();
+          }
+        });
+      }
+    }
 
     // Poll getSession() a few times — _initialize() is async and may not have
     // finished when this effect runs. The SDK fires SIGNED_IN through
@@ -161,12 +183,28 @@ export default function AdminAuth({
   const handleLogin = async () => {
     setLoading(true);
     setError(null);
-    const { error: e } = await supabase.auth.signInWithPassword({ email, password });
-    setLoading(false);
-    if (e) {
-      setError(e.message);
+    try {
+      // Backend-managed session: creates the server session (cookie) and
+      // puts the access token in RAM. Then populate the SDK session (RAM
+      // only) so useAuth / onAuthStateChange see the login.
+      await sessionLogin(email, password);
+      const accessToken = getAccessToken();
+      if (!accessToken) {
+        throw new Error("লগইন হয়েছে, কিন্তু সেশন তৈরি করা যায়নি। আবার চেষ্টা করুন।");
+      }
+      const { error: se } = await supabase.auth.setSession({
+        access_token: accessToken,
+        refresh_token: REFRESH_TOKEN_PLACEHOLDER,
+      });
+      if (se) {
+        throw new Error("লগইন হয়েছে, কিন্তু সেশন তৈরি করা যায়নি। আবার চেষ্টা করুন।");
+      }
+    } catch (e) {
+      setLoading(false);
+      setError(e instanceof Error ? e.message : "লগইন করা যায়নি। পরে আবার চেষ্টা করুন।");
       return;
     }
+    setLoading(false);
     onAuthed();
   };
 
@@ -184,12 +222,20 @@ export default function AdminAuth({
       setError(data.error ?? "Setup failed.");
       return;
     }
-    // Auto-login after setup.
-    const { error: le } = await supabase.auth.signInWithPassword({ email, password });
-    if (le) {
+    // Auto-login after setup (backend-managed session).
+    try {
+      await sessionLogin(email, password);
+    } catch {
       setError("Account created. Please log in.");
       setMode("login");
       return;
+    }
+    const accessToken = getAccessToken();
+    if (accessToken) {
+      await supabase.auth.setSession({
+        access_token: accessToken,
+        refresh_token: REFRESH_TOKEN_PLACEHOLDER,
+      });
     }
     onAuthed();
   };
