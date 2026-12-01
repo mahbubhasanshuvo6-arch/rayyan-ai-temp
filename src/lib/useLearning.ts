@@ -16,7 +16,17 @@ const SKILL_LEVELS = [
 
 export { GOAL_CATEGORIES, SKILL_LEVELS };
 
-export function useLearning(ownerLabel: string, isAuthenticated: boolean) {
+// Learning data lives in the cloud only (Cloud-Only rule), in two existing tables:
+// - goals and lesson progress: `memories` (kind='goal' / kind='fact'); the content
+//   is a JSON blob tagged with type "learning_goal" / "learning_progress", so
+//   AI-memory rows written by the Edge Function (plain text, no type marker)
+//   are never mixed in.
+// - code snippets: `knowledge_items` (subject = language); the content is a JSON
+//   blob tagged with type "code_snippet", so knowledge rows (plain text) are
+//   never mixed in.
+// No new table or migration. All rows are keyed by user_id (RLS: auth.uid() = user_id).
+// Anonymous users (userId null) get empty lists and every write returns false.
+export function useLearning(userId: string | null) {
   const [goals, setGoals] = useState<LearningGoal[]>([]);
   const [progress, setProgress] = useState<LearningProgress[]>([]);
   const [snippets, setSnippets] = useState<CodeSnippet[]>([]);
@@ -27,43 +37,111 @@ export function useLearning(ownerLabel: string, isAuthenticated: boolean) {
     setLoading(true);
     setError(null);
     try {
-      let goalsQuery = supabase.from("learning_goals").select("*").order("created_at", { ascending: false });
-      let progressQuery = supabase.from("learning_progress").select("*").order("updated_at", { ascending: false });
-      let snippetsQuery = supabase.from("code_snippets").select("*").order("created_at", { ascending: false });
-
-      if (isAuthenticated) {
-        const { data: userData } = await supabase.auth.getUser();
-        const uid = userData.user?.id;
-        if (uid) {
-          goalsQuery = goalsQuery.eq("user_id", uid);
-          progressQuery = progressQuery.eq("user_id", uid);
-          snippetsQuery = snippetsQuery.eq("user_id", uid);
-        }
-      } else {
-        goalsQuery = goalsQuery.eq("owner_label", ownerLabel);
-        progressQuery = progressQuery.eq("owner_label", ownerLabel);
-        snippetsQuery = snippetsQuery.eq("owner_label", ownerLabel);
+      if (!userId) {
+        setGoals([]);
+        setProgress([]);
+        setSnippets([]);
+        return;
       }
-
       const [goalsRes, progressRes, snippetsRes] = await Promise.all([
-        goalsQuery,
-        progressQuery,
-        snippetsQuery,
+        supabase
+          .from("memories")
+          .select("*")
+          .eq("user_id", userId)
+          .eq("kind", "goal")
+          .eq("is_active", true)
+          .order("created_at", { ascending: false }),
+        supabase
+          .from("memories")
+          .select("*")
+          .eq("user_id", userId)
+          .eq("kind", "fact")
+          .order("created_at", { ascending: false }),
+        supabase
+          .from("knowledge_items")
+          .select("*")
+          .eq("user_id", userId)
+          .order("created_at", { ascending: false }),
       ]);
 
       if (goalsRes.error) throw goalsRes.error;
       if (progressRes.error) throw progressRes.error;
       if (snippetsRes.error) throw snippetsRes.error;
 
-      setGoals((goalsRes.data as LearningGoal[]) ?? []);
-      setProgress((progressRes.data as LearningProgress[]) ?? []);
-      setSnippets((snippetsRes.data as CodeSnippet[]) ?? []);
+      const parsedGoals: LearningGoal[] = [];
+      for (const row of goalsRes.data ?? []) {
+        try {
+          const p = JSON.parse(row.content) as Record<string, unknown>;
+          if (p.type !== "learning_goal") continue;
+          parsedGoals.push({
+            id: row.id,
+            user_id: row.user_id,
+            goal: String(p.goal ?? ""),
+            category: String(p.category ?? "general"),
+            skill_level: String(p.skill_level ?? "beginner"),
+            status: String(p.status ?? "active"),
+            created_at: row.created_at,
+            updated_at: row.updated_at,
+          });
+        } catch {
+          // Skip rows that fail JSON.parse or lack the type marker.
+        }
+      }
+
+      const parsedProgress: LearningProgress[] = [];
+      for (const row of progressRes.data ?? []) {
+        try {
+          const p = JSON.parse(row.content) as Record<string, unknown>;
+          if (p.type !== "learning_progress") continue;
+          parsedProgress.push({
+            id: row.id,
+            user_id: row.user_id,
+            goal_id: (p.goal_id as string | null) ?? null,
+            lesson_id: String(p.lesson_id ?? ""),
+            lesson_title: (p.lesson_title as string | null) ?? null,
+            lesson_type: String(p.lesson_type ?? ""),
+            status: String(p.status ?? "completed"),
+            score: (p.score as number | null) ?? null,
+            notes: (p.notes as string | null) ?? null,
+            created_at: row.created_at,
+            updated_at: row.updated_at,
+          });
+        } catch {
+          // Skip rows that fail JSON.parse or lack the type marker.
+        }
+      }
+
+      const parsedSnippets: CodeSnippet[] = [];
+      for (const row of snippetsRes.data ?? []) {
+        try {
+          const p = JSON.parse(row.content) as Record<string, unknown>;
+          if (p.type !== "code_snippet") continue;
+          parsedSnippets.push({
+            id: row.id,
+            user_id: row.user_id,
+            title: row.title,
+            language: row.subject ?? "",
+            code: String(p.code ?? ""),
+            description: (p.description as string | null) ?? null,
+            tags: (p.tags as string[] | null) ?? null,
+            thread_id: (p.thread_id as string | null) ?? null,
+            created_at: row.created_at,
+            updated_at: row.updated_at,
+          });
+        } catch {
+          // Skip rows that fail JSON.parse or lack the type marker.
+        }
+      }
+
+      setGoals(parsedGoals);
+      setProgress(parsedProgress);
+      setSnippets(parsedSnippets);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Failed to load learning data.");
     } finally {
       setLoading(false);
     }
-  }, [ownerLabel, isAuthenticated]);
+  }, [userId]);
 
   useEffect(() => {
     loadAll();
@@ -72,13 +150,19 @@ export function useLearning(ownerLabel: string, isAuthenticated: boolean) {
   const addGoal = useCallback(
     async (goal: string, category: string, skillLevel: string): Promise<boolean> => {
       try {
-        const insert: Record<string, unknown> = { goal, category, skill_level: skillLevel };
-        if (isAuthenticated) {
-          insert.user_id = (await supabase.auth.getUser()).data.user?.id ?? null;
-        } else {
-          insert.owner_label = ownerLabel;
-        }
-        const { error: err } = await supabase.from("learning_goals").insert(insert);
+        if (!userId) return false;
+        const { error: err } = await supabase.from("memories").insert({
+          user_id: userId,
+          kind: "goal",
+          content: JSON.stringify({
+            type: "learning_goal",
+            goal,
+            category,
+            skill_level: skillLevel,
+            status: "active",
+          }),
+          is_active: true,
+        });
         if (err) throw err;
         await loadAll();
         return true;
@@ -87,15 +171,34 @@ export function useLearning(ownerLabel: string, isAuthenticated: boolean) {
         return false;
       }
     },
-    [ownerLabel, isAuthenticated, loadAll],
+    [userId, loadAll],
   );
 
   const updateGoalStatus = useCallback(
     async (id: string, status: string): Promise<boolean> => {
       try {
+        if (!userId) return false;
+        const { data, error: fetchErr } = await supabase
+          .from("memories")
+          .select("content")
+          .eq("id", id)
+          .maybeSingle();
+        if (fetchErr) throw fetchErr;
+        if (!data) return false;
+        let parsed: Record<string, unknown>;
+        try {
+          parsed = JSON.parse(data.content) as Record<string, unknown>;
+        } catch {
+          return false;
+        }
+        parsed.status = status;
         const { error: err } = await supabase
-          .from("learning_goals")
-          .update({ status, updated_at: new Date().toISOString() })
+          .from("memories")
+          .update({
+            content: JSON.stringify(parsed),
+            is_active: status === "active",
+            updated_at: new Date().toISOString(),
+          })
           .eq("id", id);
         if (err) throw err;
         await loadAll();
@@ -105,13 +208,14 @@ export function useLearning(ownerLabel: string, isAuthenticated: boolean) {
         return false;
       }
     },
-    [loadAll],
+    [userId, loadAll],
   );
 
   const deleteGoal = useCallback(
     async (id: string): Promise<boolean> => {
       try {
-        const { error: err } = await supabase.from("learning_goals").delete().eq("id", id);
+        if (!userId) return false;
+        const { error: err } = await supabase.from("memories").delete().eq("id", id);
         if (err) throw err;
         await loadAll();
         return true;
@@ -120,35 +224,55 @@ export function useLearning(ownerLabel: string, isAuthenticated: boolean) {
         return false;
       }
     },
-    [loadAll],
+    [userId, loadAll],
   );
 
   const markLessonComplete = useCallback(
     async (goalId: string | null, lessonId: string, lessonTitle: string, lessonType: string): Promise<boolean> => {
       try {
+        if (!userId) return false;
         const existing = progress.find(
           (p) => p.lesson_id === lessonId && (p.goal_id === goalId || (!p.goal_id && !goalId)),
         );
         if (existing) {
+          const { data, error: fetchErr } = await supabase
+            .from("memories")
+            .select("content")
+            .eq("id", existing.id)
+            .maybeSingle();
+          if (fetchErr) throw fetchErr;
+          if (!data) return false;
+          let parsed: Record<string, unknown>;
+          try {
+            parsed = JSON.parse(data.content) as Record<string, unknown>;
+          } catch {
+            return false;
+          }
+          parsed.status = "completed";
           const { error: err } = await supabase
-            .from("learning_progress")
-            .update({ status: "completed", updated_at: new Date().toISOString() })
+            .from("memories")
+            .update({
+              content: JSON.stringify(parsed),
+              updated_at: new Date().toISOString(),
+            })
             .eq("id", existing.id);
           if (err) throw err;
         } else {
-          const insert: Record<string, unknown> = {
-            lesson_id: lessonId,
-            lesson_title: lessonTitle,
-            lesson_type: lessonType,
-            status: "completed",
-            goal_id: goalId,
-          };
-          if (isAuthenticated) {
-            insert.user_id = (await supabase.auth.getUser()).data.user?.id ?? null;
-          } else {
-            insert.owner_label = ownerLabel;
-          }
-          const { error: err } = await supabase.from("learning_progress").insert(insert);
+          const { error: err } = await supabase.from("memories").insert({
+            user_id: userId,
+            kind: "fact",
+            content: JSON.stringify({
+              type: "learning_progress",
+              lesson_id: lessonId,
+              lesson_title: lessonTitle,
+              lesson_type: lessonType,
+              status: "completed",
+              goal_id: goalId,
+              score: null,
+              notes: null,
+            }),
+            is_active: true,
+          });
           if (err) throw err;
         }
         await loadAll();
@@ -158,20 +282,28 @@ export function useLearning(ownerLabel: string, isAuthenticated: boolean) {
         return false;
       }
     },
-    [ownerLabel, isAuthenticated, progress, loadAll],
+    [userId, progress, loadAll],
   );
 
   const saveSnippet = useCallback(
     async (title: string, language: string, code: string, description?: string, threadId?: string): Promise<boolean> => {
       try {
-        const insert: Record<string, unknown> = { title, language, code, description: description ?? null };
-        if (threadId) insert.thread_id = threadId;
-        if (isAuthenticated) {
-          insert.user_id = (await supabase.auth.getUser()).data.user?.id ?? null;
-        } else {
-          insert.owner_label = ownerLabel;
-        }
-        const { error: err } = await supabase.from("code_snippets").insert(insert);
+        if (!userId) return false;
+        const { error: err } = await supabase.from("knowledge_items").insert({
+          user_id: userId,
+          title,
+          subject: language,
+          level: "beginner",
+          content: JSON.stringify({
+            type: "code_snippet",
+            code,
+            description: description ?? null,
+            thread_id: threadId ?? null,
+            tags: null,
+          }),
+          source_url: null,
+          progress_percent: 0,
+        });
         if (err) throw err;
         await loadAll();
         return true;
@@ -180,13 +312,14 @@ export function useLearning(ownerLabel: string, isAuthenticated: boolean) {
         return false;
       }
     },
-    [ownerLabel, isAuthenticated, loadAll],
+    [userId, loadAll],
   );
 
   const deleteSnippet = useCallback(
     async (id: string): Promise<boolean> => {
       try {
-        const { error: err } = await supabase.from("code_snippets").delete().eq("id", id);
+        if (!userId) return false;
+        const { error: err } = await supabase.from("knowledge_items").delete().eq("id", id);
         if (err) throw err;
         await loadAll();
         return true;
@@ -195,7 +328,7 @@ export function useLearning(ownerLabel: string, isAuthenticated: boolean) {
         return false;
       }
     },
-    [loadAll],
+    [userId, loadAll],
   );
 
   return {

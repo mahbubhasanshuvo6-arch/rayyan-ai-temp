@@ -2,22 +2,13 @@ import { useEffect, useState, useCallback } from "react";
 import { supabase, EDGE_URL } from "@/lib/supabase";
 import { useSettings, accentMap } from "@/lib/useSettings";
 import { useAuth } from "@/lib/useAuth";
+import { getAnonLabel } from "@/lib/anonLabel";
 import { navigate } from "@/lib/router";
 import type { Project, GeneratedFile } from "@/lib/types";
 import {
   ArrowLeft, Sparkles, Loader2, Plus, FileCode, Trash2,
   Eye, Copy, Check, FolderOpen,
 } from "lucide-react";
-
-const SESSION_LABEL_KEY = "rayyan_owner_label";
-function getOrCreateOwnerLabel(): string {
-  let label = localStorage.getItem(SESSION_LABEL_KEY);
-  if (!label) {
-    label = `anon-${crypto.randomUUID()}`;
-    localStorage.setItem(SESSION_LABEL_KEY, label);
-  }
-  return label;
-}
 
 export default function BuilderPage() {
   const { settings } = useSettings();
@@ -32,7 +23,7 @@ export default function BuilderPage() {
   const [activeFile, setActiveFile] = useState<GeneratedFile | null>(null);
   const [copied, setCopied] = useState(false);
   const [previewHtml, setPreviewHtml] = useState<string | null>(null);
-  const ownerLabel = getOrCreateOwnerLabel();
+  const ownerLabel = getAnonLabel();
 
   const loadProjects = useCallback(async () => {
     if (!session) {

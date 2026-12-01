@@ -10,13 +10,14 @@ import {
   ExternalLink, ArrowUp, AudioLines, Camera, Image as ImageIcon, FileText, XCircle,
 } from "lucide-react";
 import {
-  loadVoiceSettings, createRecognizer, createSpeaker,
+  loadVoiceSettingsCloud, DEFAULT_VOICE, createRecognizer, createSpeaker,
   isSTTSupported, isTTSSupported, requestMicPermission, isInIframe, logVoiceDiagnostics,
   setBargeInMode,
   type VoiceSettings, type STTController,
 } from "@/lib/voice";
-import { loadWakeWordSettings, detectWakeWord, type WakeWordSettings } from "@/lib/wakeWord";
+import { loadWakeWordSettingsCloud, DEFAULT_WAKE_WORD, detectWakeWord, type WakeWordSettings } from "@/lib/wakeWord";
 import { useAuth } from "@/lib/useAuth";
+import { getAnonLabel } from "@/lib/anonLabel";
 import { useLearning, GOAL_CATEGORIES, SKILL_LEVELS } from "@/lib/useLearning";
 import {
   type Attachment, createAttachment, validateFile, formatFileSize, createThumbnail,
@@ -24,8 +25,6 @@ import {
 } from "@/lib/attachments";
 import type { ChatMessageAttachment } from "@/lib/types";
 import { GraduationCap, Target, Plus as PlusIcon, Code, Trash2 as TrashIcon, RotateCcw } from "lucide-react";
-
-const SESSION_LABEL_KEY = "rayyan_owner_label";
 
 const TOOL_LABELS: Record<string, string> = {
   web_search: "Web research",
@@ -52,15 +51,6 @@ function toolIcon(tool: string, className: string) {
   }
 }
 
-function getOrCreateOwnerLabel(): string {
-  let label = localStorage.getItem(SESSION_LABEL_KEY);
-  if (!label) {
-    label = `anon-${crypto.randomUUID()}`;
-    localStorage.setItem(SESSION_LABEL_KEY, label);
-  }
-  return label;
-}
-
 export default function ChatPage() {
   const { settings } = useSettings();
   const accent = accentMap[settings.accent_color] ?? accentMap.blue;
@@ -83,8 +73,8 @@ export default function ChatPage() {
   const [voiceRepliesOn, setVoiceRepliesOn] = useState(false);
   const [showScope, setShowScope] = useState(false);
   const [scope, setScope] = useState({ scope: "", target: "", relationship: "" });
-  const [voiceSettings, setVoiceSettings] = useState<VoiceSettings>(loadVoiceSettings());
-  const [wakeWord, setWakeWord] = useState<WakeWordSettings>(loadWakeWordSettings());
+  const [voiceSettings, setVoiceSettings] = useState<VoiceSettings>(DEFAULT_VOICE);
+  const [wakeWord, setWakeWord] = useState<WakeWordSettings>(DEFAULT_WAKE_WORD);
   const [conversationMode, setConversationMode] = useState(false);
   const [interimText, setInterimText] = useState("");
   const [showPlusMenu, setShowPlusMenu] = useState(false);
@@ -95,7 +85,7 @@ export default function ChatPage() {
   const galleryInputRef = useRef<HTMLInputElement>(null);
   const documentInputRef = useRef<HTMLInputElement>(null);
   const [docProcessing, setDocProcessing] = useState(false);
-  const ownerLabel = getOrCreateOwnerLabel();
+  const ownerLabel = getAnonLabel();
   const { session } = useAuth();
   const scrollRef = useRef<HTMLDivElement>(null);
   const sttRef = useRef<STTController | null>(null);
@@ -105,7 +95,7 @@ export default function ChatPage() {
   const startListeningRef = useRef<() => Promise<void>>(() => Promise.resolve());
   const bargeInWatcherRef = useRef<STTController | null>(null);
   const bargeInProgressRef = useRef(false);
-  const learning = useLearning(ownerLabel, !!session);
+  const learning = useLearning(session?.user.id ?? null);
   const [showLearningPanel, setShowLearningPanel] = useState(false);
   const [newGoalText, setNewGoalText] = useState("");
   const [newGoalCategory, setNewGoalCategory] = useState("programming");
@@ -155,6 +145,17 @@ export default function ChatPage() {
     loadThreads();
   }, [loadThreads]);
 
+  // Voice/wake-word preferences live in the cloud (memories, kind='preference').
+  // Anonymous users get the defaults in RAM only.
+  useEffect(() => {
+    const uid = session?.user.id ?? null;
+    if (!uid) { setVoiceSettings(DEFAULT_VOICE); setWakeWord(DEFAULT_WAKE_WORD); return; }
+    let cancelled = false;
+    loadVoiceSettingsCloud(uid).then((s) => { if (!cancelled) setVoiceSettings(s); });
+    loadWakeWordSettingsCloud(uid).then((s) => { if (!cancelled) setWakeWord(s); });
+    return () => { cancelled = true; };
+  }, [session]);
+
   // Messages of local-only threads (anonymous, no DB row) live only in memory.
   const localThreadMessages = useRef<Record<string, ChatMessage[]>>({});
 
@@ -164,6 +165,16 @@ export default function ChatPage() {
       localThreadMessages.current[activeThread.id] = messages;
     }
   }, [messages, activeThread]);
+
+  // Logout: clear the previous user's conversation from RAM so another
+  // user logging in never sees it (Cloud-Only rule).
+  useEffect(() => {
+    if (!session) {
+      setMessages([]);
+      setActiveThread(null);
+      localThreadMessages.current = {};
+    }
+  }, [session]);
 
   // Load messages when thread changes.
   useEffect(() => {
@@ -377,6 +388,7 @@ export default function ChatPage() {
           .from("memories")
           .select("content")
           .eq("user_id", session.user.id)
+          .neq("kind", "goal")
           .eq("is_active", true)
           .order("created_at", { ascending: false })
           .limit(8);

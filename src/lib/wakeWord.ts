@@ -12,13 +12,13 @@
 //   2. A settings flag so a future native Android plugin can read the
 //      same stored preference.
 
+import { supabase } from "./supabase";
+
 export interface WakeWordSettings {
   enabled: boolean;
   phrase: string;
   backgroundMode: boolean; // future — not functional yet
 }
-
-const WAKE_KEY = "rayyan_wake_word_settings";
 
 export const DEFAULT_WAKE_WORD: WakeWordSettings = {
   enabled: false,
@@ -26,24 +26,80 @@ export const DEFAULT_WAKE_WORD: WakeWordSettings = {
   backgroundMode: false,
 };
 
-export function loadWakeWordSettings(): WakeWordSettings {
+// Wake-word preferences live in the cloud (memories, kind='preference'), tagged
+// with type "wake_word_settings" so AI-memory preference rows (plain text, no
+// type marker) are never mixed in. Anonymous users get the defaults in RAM
+// only — nothing is persisted on the device (Cloud-Only rule).
+export async function loadWakeWordSettingsCloud(userId: string | null): Promise<WakeWordSettings> {
+  if (!userId) return DEFAULT_WAKE_WORD;
   try {
-    const raw = localStorage.getItem(WAKE_KEY);
-    if (!raw) return DEFAULT_WAKE_WORD;
-    const parsed = JSON.parse(raw) as Partial<WakeWordSettings>;
-    return {
-      ...DEFAULT_WAKE_WORD,
-      enabled: parsed.enabled === true,
-      phrase: typeof parsed.phrase === "string" ? parsed.phrase : DEFAULT_WAKE_WORD.phrase,
-      backgroundMode: false, // always false until native impl exists
-    };
+    const { data, error } = await supabase
+      .from("memories")
+      .select("id, content")
+      .eq("user_id", userId)
+      .eq("kind", "preference")
+      .order("created_at", { ascending: false });
+    if (error || !data) return DEFAULT_WAKE_WORD;
+    for (const row of data) {
+      try {
+        const parsed = JSON.parse(row.content) as Partial<WakeWordSettings> & { type?: string };
+        if (parsed.type !== "wake_word_settings") continue;
+        return {
+          ...DEFAULT_WAKE_WORD,
+          enabled: parsed.enabled === true,
+          phrase: typeof parsed.phrase === "string" ? parsed.phrase : DEFAULT_WAKE_WORD.phrase,
+          backgroundMode: false, // always false until native impl exists
+        };
+      } catch {
+        // Skip unparseable rows.
+      }
+    }
+    return DEFAULT_WAKE_WORD;
   } catch {
     return DEFAULT_WAKE_WORD;
   }
 }
 
-export function saveWakeWordSettings(s: WakeWordSettings): void {
-  localStorage.setItem(WAKE_KEY, JSON.stringify({ ...s, backgroundMode: false }));
+export async function saveWakeWordSettingsCloud(userId: string | null, s: WakeWordSettings): Promise<boolean> {
+  if (!userId) return false;
+  const payload = JSON.stringify({ ...s, backgroundMode: false, type: "wake_word_settings" });
+  try {
+    const { data, error } = await supabase
+      .from("memories")
+      .select("id, content")
+      .eq("user_id", userId)
+      .eq("kind", "preference")
+      .order("created_at", { ascending: false });
+    if (error) return false;
+    let existingId: string | null = null;
+    for (const row of data ?? []) {
+      try {
+        const parsed = JSON.parse(row.content) as { type?: string };
+        if (parsed.type === "wake_word_settings") {
+          existingId = row.id;
+          break;
+        }
+      } catch {
+        // Skip unparseable rows.
+      }
+    }
+    if (existingId) {
+      const { error: updErr } = await supabase
+        .from("memories")
+        .update({ content: payload, updated_at: new Date().toISOString() })
+        .eq("id", existingId);
+      return !updErr;
+    }
+    const { error: insErr } = await supabase.from("memories").insert({
+      user_id: userId,
+      kind: "preference",
+      content: payload,
+      is_active: true,
+    });
+    return !insErr;
+  } catch {
+    return false;
+  }
 }
 
 const WAKE_PATTERNS = [

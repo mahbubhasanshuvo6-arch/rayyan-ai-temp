@@ -2,13 +2,13 @@
 // Uses the Web Speech API which is available inside the Capacitor WebView
 // on Android via the system speech services.
 
+import { supabase } from "./supabase";
+
 export interface VoiceSettings {
   sttLang: string;
   ttsLang: string;
   autoSend: boolean;
 }
-
-const VOICE_KEY = "rayyan_voice_settings";
 
 export const DEFAULT_VOICE: VoiceSettings = {
   sttLang: "bn-BD",
@@ -16,24 +16,85 @@ export const DEFAULT_VOICE: VoiceSettings = {
   autoSend: false,
 };
 
-export function loadVoiceSettings(): VoiceSettings {
+// Voice preferences live in the cloud (memories, kind='preference'), tagged
+// with type "voice_settings" so AI-memory preference rows (plain text, no
+// type marker) are never mixed in. Anonymous users get the defaults in RAM
+// only — nothing is persisted on the device (Cloud-Only rule).
+export async function loadVoiceSettingsCloud(userId: string | null): Promise<VoiceSettings> {
+  if (!userId) return DEFAULT_VOICE;
   try {
-    const raw = localStorage.getItem(VOICE_KEY);
-    if (!raw) return DEFAULT_VOICE;
-    const parsed = JSON.parse(raw) as Partial<VoiceSettings>;
-    return {
-      ...DEFAULT_VOICE,
-      sttLang: typeof parsed.sttLang === "string" ? parsed.sttLang : DEFAULT_VOICE.sttLang,
-      ttsLang: typeof parsed.ttsLang === "string" ? parsed.ttsLang : DEFAULT_VOICE.ttsLang,
-      autoSend: parsed.autoSend === true,
-    };
+    const { data, error } = await supabase
+      .from("memories")
+      .select("id, content")
+      .eq("user_id", userId)
+      .eq("kind", "preference")
+      .order("created_at", { ascending: false });
+    if (error || !data) return DEFAULT_VOICE;
+    for (const row of data) {
+      try {
+        const parsed = JSON.parse(row.content) as Partial<VoiceSettings> & { type?: string };
+        if (parsed.type !== "voice_settings") continue;
+        return {
+          ...DEFAULT_VOICE,
+          sttLang: typeof parsed.sttLang === "string" ? parsed.sttLang : DEFAULT_VOICE.sttLang,
+          ttsLang: typeof parsed.ttsLang === "string" ? parsed.ttsLang : DEFAULT_VOICE.ttsLang,
+          autoSend: parsed.autoSend === true,
+        };
+      } catch {
+        // Skip unparseable rows.
+      }
+    }
+    return DEFAULT_VOICE;
   } catch {
     return DEFAULT_VOICE;
   }
 }
 
-export function saveVoiceSettings(s: VoiceSettings): void {
-  localStorage.setItem(VOICE_KEY, JSON.stringify(s));
+export async function saveVoiceSettingsCloud(userId: string | null, s: VoiceSettings): Promise<boolean> {
+  if (!userId) return false;
+  const payload = JSON.stringify({
+    type: "voice_settings",
+    sttLang: s.sttLang,
+    ttsLang: s.ttsLang,
+    autoSend: s.autoSend,
+  });
+  try {
+    const { data, error } = await supabase
+      .from("memories")
+      .select("id, content")
+      .eq("user_id", userId)
+      .eq("kind", "preference")
+      .order("created_at", { ascending: false });
+    if (error) return false;
+    let existingId: string | null = null;
+    for (const row of data ?? []) {
+      try {
+        const parsed = JSON.parse(row.content) as { type?: string };
+        if (parsed.type === "voice_settings") {
+          existingId = row.id;
+          break;
+        }
+      } catch {
+        // Skip unparseable rows.
+      }
+    }
+    if (existingId) {
+      const { error: updErr } = await supabase
+        .from("memories")
+        .update({ content: payload, updated_at: new Date().toISOString() })
+        .eq("id", existingId);
+      return !updErr;
+    }
+    const { error: insErr } = await supabase.from("memories").insert({
+      user_id: userId,
+      kind: "preference",
+      content: payload,
+      is_active: true,
+    });
+    return !insErr;
+  } catch {
+    return false;
+  }
 }
 
 export function isSTTSupported(): boolean {

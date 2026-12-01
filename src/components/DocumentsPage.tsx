@@ -1,6 +1,7 @@
 import { useState, useCallback, useEffect, useRef } from "react";
 import { supabase, EDGE_URL } from "@/lib/supabase";
 import { navigate } from "@/lib/router";
+import { getAnonLabel } from "@/lib/anonLabel";
 import type { UserDocument } from "@/lib/types";
 import {
   FileText, Upload, Trash2, ArrowLeft, Loader2, AlertCircle,
@@ -8,16 +9,6 @@ import {
 } from "lucide-react";
 
 const MAX_FILE_SIZE = 10 * 1024 * 1024; // 10 MB
-const SESSION_LABEL_KEY = "rayyan_owner_label";
-
-function getOrCreateOwnerLabel(): string {
-  let label = localStorage.getItem(SESSION_LABEL_KEY);
-  if (!label) {
-    label = `anon-${crypto.randomUUID()}`;
-    localStorage.setItem(SESSION_LABEL_KEY, label);
-  }
-  return label;
-}
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -34,7 +25,7 @@ export default function DocumentsPage() {
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
   const [dragOver, setDragOver] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const ownerLabel = getOrCreateOwnerLabel();
+  const ownerLabel = getAnonLabel();
 
   const load = useCallback(async () => {
     setLoading(true);
