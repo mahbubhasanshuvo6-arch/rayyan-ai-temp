@@ -339,7 +339,11 @@ const OLLAMA_TIMEOUT_MS = 30000;
 // sending an image request to them silently drops the image. So image
 // requests try Gemini Vision first, then Groq's vision model (Llama 4
 // Scout, OpenAI-style image_url parts). Never send images to a text-only model.
-const GEMINI_VISION_MODEL = "gemini-3.8-flash";
+// gemini-3.8-flash (v15–v17) kept failing: free-tier daily quota is only
+// 20 requests/day and it was exceeded, then overloaded, then timed out.
+// gemini-2.5-flash has a separate, larger free-tier quota, so it is the
+// better Gemini vision model to try.
+const GEMINI_VISION_MODEL = "gemini-2.5-flash";
 // NOTE: Llama 4 Scout (v15) and Llama 4 Maverick (v16) were both tried and
 // Groq returned "The model ... does not exist or you do not have access to
 // it" for each. Llama 3.2 11B Vision is Groq's original vision model —
