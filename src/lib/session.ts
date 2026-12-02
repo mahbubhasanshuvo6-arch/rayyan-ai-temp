@@ -13,7 +13,6 @@
 // ---------------------------------------------------------------------------
 
 const SUPABASE_URL = import.meta.env.VITE_SUPABASE_URL as string;
-const ANON_KEY = import.meta.env.VITE_SUPABASE_ANON_KEY as string;
 const SESSION_MANAGER_URL = `${SUPABASE_URL}/functions/v1/session-manager`;
 
 export type SessionUser = {
@@ -45,10 +44,18 @@ type SessionManagerData = {
 /**
  * Call the session-manager Edge Function. Every call uses
  * credentials: "include" so the browser sends the __Host-rayyan_session
- * cookie, and the apikey + X-Rayyan-Session headers the function requires.
- * (The browser sets the Origin header automatically for POST requests —
- * Origin is a forbidden header, so the entry below is ignored by the browser
- * and the real page origin is sent instead; the Edge Function validates it.)
+ * cookie, and the X-Rayyan-Session header the function requires.
+ * NOTE: no `apikey` header is sent. The function runs with verify_jwt=false
+ * and never reads or validates an apikey (proven live: a login request
+ * without it reaches auth and returns 401 for bad credentials). Sending it
+ * broke login in browsers: the fetch is a CORS-preflighted request, and the
+ * function's Access-Control-Allow-Headers lists only Content-Type and
+ * X-Rayyan-Session, so the preflight failed, fetch() threw, and login showed
+ * "সার্ভারের সঙ্গে সংযোগ করা যায়নি" — while script tests (no preflight)
+ * passed. (The browser sets the Origin header automatically for POST
+ * requests — Origin is a forbidden header, so the entry below is ignored by
+ * the browser and the real page origin is sent instead; the Edge Function
+ * validates it.)
  */
 async function callSessionManager(
   action: "login" | "refresh" | "logout",
@@ -61,7 +68,6 @@ async function callSessionManager(
       credentials: "include",
       headers: {
         "Content-Type": "application/json",
-        apikey: ANON_KEY,
         "X-Rayyan-Session": "1",
         ...(typeof window !== "undefined"
           ? { Origin: window.location.origin }
