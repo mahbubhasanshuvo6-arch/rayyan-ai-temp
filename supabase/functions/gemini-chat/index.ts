@@ -467,6 +467,28 @@ async function callGemini(
 }
 
 // ---------- Provider call: Groq (OpenAI-compatible chat completions) ----------
+// Native tool definition (v22 fix): gpt-oss models are trained for native
+// function calling. When the system prompt tells them to use web_search but
+// the request defines NO tools, Groq rejects the model's tool call with
+// HTTP 400 "Tool choice is none, but model called a tool". So web_search
+// is defined natively (OpenAI function format) whenever the prompt carries
+// tool instructions, and native tool calls are converted back to the
+// ```tool text-block format the existing tool flow already parses.
+const GROQ_WEB_SEARCH_TOOL = {
+  type: "function",
+  function: {
+    name: "web_search",
+    description: "Search the web for current/live information (weather, news, prices, schedules). Use when the user asks about today's events, current conditions, or anything that changes over time.",
+    parameters: {
+      type: "object",
+      properties: {
+        query: { type: "string", description: "The search query, e.g. 'Dhaka weather today'" },
+      },
+      required: ["query"],
+    },
+  },
+};
+
 async function callGroq(
   model: string,
   systemPrompt: string,
@@ -515,6 +537,15 @@ async function callGroq(
   if (isReasoningModel) {
     requestBody.reasoning_effort = "low";
   }
+  // Native tool calling (v22 fix): define web_search natively whenever the
+  // prompt carries tool instructions, so the model's tool call is accepted
+  // instead of rejected with 400 "Tool choice is none, but model called
+  // a tool". Prompts without tool instructions (streaming, follow-up) get
+  // no tools, so the model answers in plain text.
+  if (systemPrompt.includes("Available tools")) {
+    requestBody.tools = [GROQ_WEB_SEARCH_TOOL];
+    requestBody.tool_choice = "auto";
+  }
   try {
     const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
       method: "POST",
@@ -538,7 +569,24 @@ async function callGroq(
     // gpt-oss-120b is a reasoning model: it may put output in reasoning_content
     // or return empty content with tool_calls. Prefer content, fall back to
     // reasoning_content, then to an empty string (callers handle empty text).
-    const text = msg.content ?? msg.reasoning_content ?? "";
+    // Native tool call (v22 fix): if the model used the native web_search
+    // tool, convert it to the ```tool text-block format the existing tool
+    // flow parses, so no other code changes are needed. A native tool call
+    // normally comes with empty text content.
+    let text = msg.content ?? msg.reasoning_content ?? "";
+    const nativeToolCalls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
+    const webSearchCall = nativeToolCalls.find((tc: { function?: { name?: string } }) => tc?.function?.name === "web_search");
+    if (webSearchCall) {
+      let q = "";
+      try {
+        q = (JSON.parse(webSearchCall.function?.arguments ?? "{}") as { query?: string }).query ?? "";
+      } catch {
+        q = "";
+      }
+      if (q) {
+        text = "```tool\n" + JSON.stringify({ tool: "web_search", args: { query: q } }) + "\n```";
+      }
+    }
     const usage = data?.usage ?? {};
     const pt = usage.prompt_tokens ?? 0;
     const ct = usage.completion_tokens ?? 0;
@@ -1608,8 +1656,12 @@ function formatTavilyForModel(tav: TavilyResponse): string {
   if (!tav.ok || tav.results.length === 0) {
     return `Web search returned no usable results${tav.error ? ` (${tav.error})` : ""}. Answer from your own knowledge and clearly tell the user you could not verify with a live search.`;
   }
-  const lines = tav.results.map((r, i) =>
-    `[${i + 1}] ${r.title}\nURL: ${r.url}\n${r.content}`
+  // Fast Response System (v22): keep the model context small so the
+  // follow-up prompt stays well under Groq's free-tier TPM limit (8000
+  // tokens/min on gpt-oss-20b). Top 3 results, 800 chars each. The
+  // frontend still receives all 5 sources in the `sources` field.
+  const lines = tav.results.slice(0, 3).map((r, i) =>
+    `[${i + 1}] ${r.title}\nURL: ${r.url}\n${r.content.slice(0, 800)}`
   );
   return `\n\nWEB SEARCH RESULTS (from Tavily — cite these URLs verbatim, do not invent or modify URLs):\n${lines.join("\n\n")}\n\nWhen you use information from these results, cite the source as a numbered reference using the exact URL above. Clearly distinguish web-sourced facts from your own explanation. If the results do not fully answer the question, say so and supplement with your own knowledge marked as general explanation.`;
 }
@@ -2904,6 +2956,27 @@ Deno.serve(async (req: Request) => {
                       s.max_tokens,
                     ),
                 });
+              }
+              // Fast Response System (v22): second Groq follow-up with the
+              // OTHER model. Each Groq model has its own TPM rate limit, so
+              // when the first model is rate-limited (8000 TPM on the free
+              // tier) the other usually still has budget. This keeps live-
+              // info answers working instead of returning sources-only.
+              if (GROQ_KEY && result.provider === "groq") {
+                const otherModel = result.model === FAST_TEXT_MODEL ? s.model : FAST_TEXT_MODEL;
+                if (otherModel !== result.model) {
+                  followProviders.push({
+                    name: "groq-alt",
+                    call: async () =>
+                      callGroq(
+                        otherModel,
+                        followSystem + researchContext + citationInstruction,
+                        [...history, { role: "user", content: enrichedMessage }],
+                        s.temperature,
+                        s.max_tokens,
+                      ),
+                  });
+                }
               }
               // OpenRouter as last resort.
               if (OPENROUTER_KEY) {
