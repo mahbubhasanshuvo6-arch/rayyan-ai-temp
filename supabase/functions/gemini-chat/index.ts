@@ -356,6 +356,53 @@ const GEMINI_VISION_MODEL = "gemini-3.8-flash";
 // for it (see below) — a text-only model must NEVER be used for vision.
 const GROQ_VISION_MODEL = "qwen/qwen3.8-27b";
 
+// ---------- Fast Response System (v22) ----------
+// Goal: simple questions answered fast (small model, short output, no
+// waiting on a failing provider); images answered by the vision model
+// directly; hard questions still get the big model. Nothing here touches
+// secrets — only model routing, timeouts and history size.
+const FAST_TEXT_MODEL = "openai/gpt-oss-20b"; // small, fast Groq model
+const FAST_MAX_TOKENS = 512; // simple answers are short; keeps output fast
+const HISTORY_MAX_MESSAGES = 12; // recent context only (website sends max 20)
+const HISTORY_MAX_CHARS = 6000; // char budget for the history window
+const GEMINI_VISION_FALLBACK_TIMEOUT_MS = 15000; // short timeout for the Gemini vision fallback (single attempt, no retry)
+
+// Text chat NEVER falls back to Gemini: Gemini is failing upstream on
+// essentially every call, and waiting up to 25s for it defeats the fast
+// path. Groq 20B <-> 120B is the fallback pair for text. (Vision keeps a
+// short-timeout Gemini fallback — see the VISION block.)
+const TEXT_GEMINI_FALLBACK = false;
+
+// Classify a user message as a simple question (fast model) or a hard one
+// (big model). Hard = long message, code block, or an explicit request for
+// detail / analysis / debugging / code. Everything else is simple by default.
+function classifyComplexity(message: string): "simple" | "hard" {
+  const m = (message ?? "").trim();
+  if (m.length > 600) return "hard";
+  if (/```/.test(m)) return "hard";
+  const hardRe = /(বিশ্লেষণ|বিস্তারিত|গভীর|ডিবাগ|ব্যাখ্যা|ধাপে ধাপে|তুলনা|গবেষণা|রচনা|কোড|প্রোগ্রাম|debug|analy[sz]e|analysis|detailed|in detail|step.by.step|compare|research|essay|write (a |the )?code|program)/i;
+  if (hardRe.test(m)) return "hard";
+  return "simple";
+}
+
+// Trim chat history to the recent context window: last N messages and a
+// char budget, always keeping at least the last 4 messages so the current
+// turn keeps its context. The full history is never sent to a provider.
+function trimHistory(
+  history: Array<{ role: string; content: string }>,
+  maxMessages: number = HISTORY_MAX_MESSAGES,
+  maxChars: number = HISTORY_MAX_CHARS
+): Array<{ role: string; content: string }> {
+  const sliced = history.slice(-maxMessages);
+  let total = sliced.reduce((n, m) => n + (m.content?.length ?? 0), 0);
+  let start = 0;
+  while (total > maxChars && sliced.length - start > 4) {
+    total -= sliced[start].content?.length ?? 0;
+    start++;
+  }
+  return sliced.slice(start);
+}
+
 async function callGemini(
   model: string,
   systemPrompt: string,
@@ -419,41 +466,6 @@ async function callGemini(
   }
 }
 
-// ---------- Gemini Vision with retry (exponential backoff) ----------
-// Gemini Vision often fails with 429 (rate limit / quota) or 503 (high
-// demand / overloaded). Those are TRANSIENT — a short wait and a retry
-// often succeeds. Retry up to 3 attempts with exponential backoff
-// (1s, 2s). Only 429 and 503 are retried: 504 (timeout) already consumed
-// the full 60s image timeout, so retrying it would exceed the function's
-// time budget; 400/401/403/404 are permanent (wrong model, bad key, bad
-// request) and must fail immediately. After all attempts fail, the last
-// error is thrown so the caller can fall back to Groq Vision.
-async function callGeminiVisionWithRetry(
-  model: string,
-  systemPrompt: string,
-  contents: Array<{ role: string; parts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }> }>,
-  temperature: number,
-  maxTokens: number
-): Promise<ProviderResult> {
-  const MAX_ATTEMPTS = 3;
-  let lastErr: Error & { status?: number } | null = null;
-  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
-    try {
-      return await callGemini(model, systemPrompt, contents, temperature, maxTokens);
-    } catch (e) {
-      const err = e as Error & { status?: number };
-      lastErr = err;
-      const status = err.status ?? 0;
-      const retryable = status === 429 || status === 503;
-      if (!retryable || attempt === MAX_ATTEMPTS) throw err;
-      const delayMs = 1000 * Math.pow(2, attempt - 1); // 1s, then 2s
-      console.error(`[vision] Gemini Vision attempt ${attempt} failed (status=${status}); retrying in ${delayMs}ms`);
-      await new Promise((r) => setTimeout(r, delayMs));
-    }
-  }
-  throw lastErr!;
-}
-
 // ---------- Provider call: Groq (OpenAI-compatible chat completions) ----------
 async function callGroq(
   model: string,
@@ -461,7 +473,8 @@ async function callGroq(
   history: Array<{ role: string; content: string }>,
   temperature: number,
   maxTokens: number,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  isFastPath = false
 ): Promise<ProviderResult> {
   const messages = [
     { role: "system", content: systemPrompt },
@@ -483,9 +496,16 @@ async function callGroq(
   // Non-reasoning Groq models (e.g. qwen/qwen3.8-27b) have a per-minute
   // output token limit of 1000. Cap max_tokens accordingly to avoid
   // "Request too large" errors.
-  const effectiveMaxTokens = isReasoningModel
-    ? Math.max(maxTokens, 4096)
-    : Math.min(maxTokens, 1000);
+  // Fast path (v22): honour the small max_tokens cap (512) so simple
+  // answers finish quickly. The 4096 floor exists to stop reasoning models
+  // returning empty content; with reasoning_effort="low" the reasoning
+  // budget is small, and an empty result is caught by callers (garbage
+  // check) and retried with the big model at full tokens.
+  const effectiveMaxTokens = isFastPath
+    ? maxTokens
+    : isReasoningModel
+      ? Math.max(maxTokens, 4096)
+      : Math.min(maxTokens, 1000);
   const requestBody: Record<string, unknown> = {
     model,
     messages,
@@ -690,7 +710,8 @@ async function* streamGroq(
   history: Array<{ role: string; content: string }>,
   temperature: number,
   maxTokens: number,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  isFastPath = false
 ): AsyncGenerator<StreamChunk> {
   const messages = [
     { role: "system", content: systemPrompt },
@@ -706,11 +727,14 @@ async function* streamGroq(
   const onExternalAbort = () => ctrl.abort();
   if (signal) signal.addEventListener("abort", onExternalAbort);
   // Same model rules as callGroq (reasoning models need reasoning_effort,
-  // non-reasoning models cap max_tokens at 1000).
+  // non-reasoning models cap max_tokens at 1000). Fast path (v22) honours
+  // the small cap — see callGroq.
   const isReasoningModel = model.includes("gpt-oss");
-  const effectiveMaxTokens = isReasoningModel
-    ? Math.max(maxTokens, 4096)
-    : Math.min(maxTokens, 1000);
+  const effectiveMaxTokens = isFastPath
+    ? maxTokens
+    : isReasoningModel
+      ? Math.max(maxTokens, 4096)
+      : Math.min(maxTokens, 1000);
   const requestBody: Record<string, unknown> = {
     model,
     messages,
@@ -899,6 +923,7 @@ type ChatStreamContext = {
   enrichedMessage: string;
   groqSystemPrompt: string;
   primaryProvider: string;
+  reqStart: number; // Fast Response System (v22): request start for TTFT/total timing
 };
 
 // Serve a chat request as an SSE stream. Tries providers in the same order
@@ -908,7 +933,7 @@ type ChatStreamContext = {
 // client sees either text/event-stream or application/json — never a broken
 // half-stream.
 async function handleChatStream(ctx: ChatStreamContext): Promise<Response> {
-  const { s, effectiveSystem, contents, history, enrichedMessage, groqSystemPrompt, primaryProvider } = ctx;
+  const { s, effectiveSystem, contents, history, enrichedMessage, groqSystemPrompt, primaryProvider, reqStart } = ctx;
   const streamSystem = stripToolInstructions(effectiveSystem);
   const streamAbort = new AbortController();
   const groqHistory = [...history, { role: "user", content: enrichedMessage }];
@@ -916,18 +941,27 @@ async function handleChatStream(ctx: ChatStreamContext): Promise<Response> {
   type Attempt = { name: string; gen: () => AsyncGenerator<StreamChunk> };
   const attempts: Attempt[] = [];
   if (primaryProvider === "groq") {
+    // Fast Response System (v22): route like the non-streaming path —
+    // simple questions stream from the fast model (20B, 512 tokens), hard
+    // ones from the big model. One fallback attempt to the other Groq
+    // model. No Gemini streaming attempt (text never waits on Gemini).
+    const route = classifyComplexity(enrichedMessage);
+    const fastFirst = route === "simple";
+    const firstModel = fastFirst ? FAST_TEXT_MODEL : s.model;
+    const firstMax = fastFirst ? FAST_MAX_TOKENS : s.max_tokens;
+    const secondModel = fastFirst ? s.model : FAST_TEXT_MODEL;
+    const secondMax = fastFirst ? s.max_tokens : FAST_MAX_TOKENS;
     if (GROQ_KEY && Date.now() >= groqCooldownUntil) {
       attempts.push({
         name: "groq",
-        gen: () => streamGroq(s.model, streamSystem, groqHistory, s.temperature, s.max_tokens, streamAbort.signal),
+        gen: () => streamGroq(firstModel, streamSystem, groqHistory, s.temperature, firstMax, streamAbort.signal, fastFirst),
       });
-    }
-    // Gemini fallback mirrors step 2a (hardcoded gemini-3.8-flash).
-    if (GEMINI_KEY && Date.now() >= geminiCooldownUntil) {
-      attempts.push({
-        name: "gemini",
-        gen: () => streamGemini("gemini-3.8-flash", streamSystem, contents, s.temperature, s.max_tokens, streamAbort.signal),
-      });
+      if (secondModel !== firstModel) {
+        attempts.push({
+          name: "groq",
+          gen: () => streamGroq(secondModel, streamSystem, groqHistory, s.temperature, secondMax, streamAbort.signal, !fastFirst),
+        });
+      }
     }
   } else {
     // Gemini primary (with the daily-quota cooldown).
@@ -970,6 +1004,7 @@ async function handleChatStream(ctx: ChatStreamContext): Promise<Response> {
   // Try each attempt until one yields a real (non-empty) first chunk.
   let activeGen: AsyncGenerator<StreamChunk> | null = null;
   let firstChunk: StreamChunk | null = null;
+  let firstChunkAt: number | null = null; // Fast Response System (v22): TTFT
   let lastErr: { status: number; message: string } | null = null;
   let fallbackAttempted = false;
   for (let i = 0; i < attempts.length; i++) {
@@ -980,6 +1015,7 @@ async function handleChatStream(ctx: ChatStreamContext): Promise<Response> {
       if (!r.done && r.value.delta) {
         activeGen = gen;
         firstChunk = r.value;
+        firstChunkAt = Date.now();
         if (i > 0) fallbackAttempted = true;
         break;
       }
@@ -1065,6 +1101,12 @@ async function handleChatStream(ctx: ChatStreamContext): Promise<Response> {
           model,
           usage: { pt, ct, total, cost: estimateCost(model, pt, ct) },
           truncated: isMaxFinal && !looksComplete(fullText),
+          // Fast Response System (v22): per-request performance measurement.
+          timing: {
+            ttft_ms: (firstChunkAt ?? Date.now()) - reqStart,
+            total_ms: Date.now() - reqStart,
+            fallback: fallbackAttempted,
+          },
         });
       } catch (e) {
         const err = e as Error & { status?: number };
@@ -1927,6 +1969,8 @@ async function checkDependencies(
 
 // ---------- Main handler ----------
 Deno.serve(async (req: Request) => {
+  // Fast Response System (v22): request start for TTFT/total timing.
+  const reqStart = Date.now();
   if (req.method === "OPTIONS") {
     return new Response(null, { status: 200, headers: corsHeaders });
   }
@@ -2044,8 +2088,9 @@ Deno.serve(async (req: Request) => {
 
     // ---- CHAT MODE ----
     if (mode === "chat") {
+      // Fast Response System (v22): send only recent context to providers.
       const history: Array<{ role: string; content: string }> =
-        body.history ?? [];
+        trimHistory(body.history ?? []);
       const message: string = body.message ?? "";
       const confirmed: boolean = body.confirmed === true;
 
@@ -2273,7 +2318,7 @@ Deno.serve(async (req: Request) => {
       if (streamRequested && !hasAttachments && (primaryProvider === "groq" || primaryProvider === "gemini") && !needsLiveInfo(message)) {
         return await handleChatStream({
           s, effectiveSystem, contents, history, enrichedMessage,
-          groqSystemPrompt, primaryProvider,
+          groqSystemPrompt, primaryProvider, reqStart,
         });
       }
 
@@ -2317,40 +2362,21 @@ Deno.serve(async (req: Request) => {
 
       // ---- VISION (image attachments) ----
       // Images need a vision-capable model. The normal dispatch below would
-      // send them to the text-only primary (Groq gpt-oss-120b) or the Groq
-      // fallback — both silently drop the image (the old image_dropped path).
-      // So for image requests: try Gemini Vision first (native inlineData,
-      // with exponential-backoff retry on 429/503), then the Groq vision
-      // model (image_url parts). Never send an image to a text-only model.
-      // If BOTH vision providers fail, return a clear Bengali error instead
-      // of a text-only answer that never saw the image.
+      // send them to a text-only model (Groq gpt-oss) — which silently drops
+      // the image (the old image_dropped path). So for image requests, use
+      // the vision model directly, with the REAL image content (dataUrl).
+      // Fast Response System (v22): Groq Vision (qwen/qwen3.8-27b) FIRST —
+      // Gemini Vision is failing upstream on essentially every call, and
+      // its 3-attempt retry (up to 60s each) is what made vision take
+      // 55-68s. Gemini is now only a fallback, with a SHORT timeout and a
+      // SINGLE attempt. Never send an image to a text-only model. If BOTH
+      // vision providers fail, return a clear Bengali error instead of a
+      // text-only answer that never saw the image.
       let visionHandled = false;
       if (imageAttachments.length > 0) {
-        let geminiVisionErr: { status: number; message: string } | null = null;
         let groqVisionErr: { status: number; message: string } | null = null;
-        if (GEMINI_KEY) {
-          try {
-            const vr = await callGeminiVisionWithRetry(
-              GEMINI_VISION_MODEL, effectiveSystem, contents, s.temperature, s.max_tokens
-            );
-            if (!isGarbageResponse(vr)) {
-              result = vr;
-              visionHandled = true;
-            } else {
-              geminiVisionErr = { status: 502, message: "Gemini Vision returned an empty or unusable response." };
-            }
-          } catch (e) {
-            const err = e as Error & { status?: number };
-            geminiVisionErr = { status: err.status ?? 0, message: err.message };
-          }
-        } else {
-          geminiVisionErr = { status: 0, message: "GEMINI_API_KEY not configured" };
-        }
-        // Log WHY Gemini Vision failed — a vision failure must never be silent.
-        if (geminiVisionErr) {
-          console.error(`[vision] Gemini Vision failed: status=${geminiVisionErr.status} message=${geminiVisionErr.message}`);
-        }
-        if (!visionHandled && GROQ_KEY) {
+        let geminiVisionErr: { status: number; message: string } | null = null;
+        if (GROQ_KEY) {
           try {
             const vr = await callGroqVision(
               GROQ_VISION_MODEL, groqSystemPrompt, history, enrichedMessage,
@@ -2367,8 +2393,32 @@ Deno.serve(async (req: Request) => {
             groqVisionErr = { status: err.status ?? 0, message: err.message };
             console.error(`[vision] Groq Vision failed: status=${groqVisionErr.status} message=${groqVisionErr.message}`);
           }
-        } else if (!visionHandled && !GROQ_KEY) {
+        } else {
           groqVisionErr = { status: 0, message: "GROQ_API_KEY not configured" };
+        }
+        // Gemini fallback: ONE attempt with a short timeout — no retry loop.
+        if (!visionHandled && GEMINI_KEY) {
+          try {
+            const sig = AbortSignal.timeout(GEMINI_VISION_FALLBACK_TIMEOUT_MS);
+            const vr = await callGemini(
+              GEMINI_VISION_MODEL, effectiveSystem, contents, s.temperature, s.max_tokens, sig
+            );
+            if (!isGarbageResponse(vr)) {
+              result = vr;
+              visionHandled = true;
+            } else {
+              geminiVisionErr = { status: 502, message: "Gemini Vision returned an empty or unusable response." };
+            }
+          } catch (e) {
+            const err = e as Error & { status?: number };
+            geminiVisionErr = { status: err.status ?? 0, message: err.message };
+          }
+        } else if (!visionHandled && !GEMINI_KEY) {
+          geminiVisionErr = { status: 0, message: "GEMINI_API_KEY not configured" };
+        }
+        // Log WHY vision failed — a vision failure must never be silent.
+        if (geminiVisionErr) {
+          console.error(`[vision] Gemini Vision fallback failed: status=${geminiVisionErr.status} message=${geminiVisionErr.message}`);
         }
         if (!visionHandled) {
           // User-facing error: ONE clean Bengali message. The detailed
@@ -2380,6 +2430,7 @@ Deno.serve(async (req: Request) => {
             error: "ছবিটি দেখা যায়নি। ছবি বিশ্লেষণের সেবা এখন ব্যস্ত আছে। অনুগ্রহ করে কিছুক্ষণ পরে আবার চেষ্টা করুন।",
             error_code: "vision_unavailable",
             retryable: true,
+            timing: { ttft_ms: Date.now() - reqStart, total_ms: Date.now() - reqStart, fallback: true },
           }, 502);
         }
       }
@@ -2406,20 +2457,50 @@ Deno.serve(async (req: Request) => {
         primaryErr = { status: 0, message: "HF_TOKEN not configured" };
         result = null as unknown as ProviderResult;
       } else if (primaryProvider === "groq" && GROQ_KEY) {
-        try {
-          result = await callGroq(
-            s.model, effectiveSystem,
-            [...history, { role: "user", content: enrichedMessage }],
-            s.temperature, s.max_tokens
-          );
-          if (isGarbageResponse(result)) {
-            primaryErr = { status: 502, message: "Groq returned an empty or unusable response." };
+        // Fast Response System (v22): route simple questions to the small
+        // fast model (20B, 512 tokens) and hard ones to the big model
+        // (s.model, full tokens). One fallback attempt to the other Groq
+        // model on a retryable failure; the same request is never run more
+        // than twice, and Gemini is never waited on for text (step 2a is
+        // disabled — see TEXT_GEMINI_FALLBACK).
+        const route = classifyComplexity(message);
+        const fastFirst = route === "simple";
+        const firstModel = fastFirst ? FAST_TEXT_MODEL : s.model;
+        const firstMax = fastFirst ? FAST_MAX_TOKENS : s.max_tokens;
+        const secondModel = fastFirst ? s.model : FAST_TEXT_MODEL;
+        const secondMax = fastFirst ? s.max_tokens : FAST_MAX_TOKENS;
+        const textAttempts = firstModel === secondModel
+          ? [{ model: firstModel, maxTokens: firstMax, fast: fastFirst }]
+          : [
+              { model: firstModel, maxTokens: firstMax, fast: fastFirst },
+              { model: secondModel, maxTokens: secondMax, fast: !fastFirst },
+            ];
+        for (let gi = 0; gi < textAttempts.length; gi++) {
+          const att = textAttempts[gi];
+          try {
+            const r = await callGroq(
+              att.model, effectiveSystem,
+              [...history, { role: "user", content: enrichedMessage }],
+              s.temperature, att.maxTokens, undefined, att.fast
+            );
+            if (isGarbageResponse(r)) {
+              primaryErr = { status: 502, message: `Groq model ${att.model} returned an empty or unusable response.` };
+              result = null as unknown as ProviderResult;
+              if (gi > 0) fallbackAttempted = true;
+              continue;
+            }
+            result = r;
+            if (gi > 0) fallbackAttempted = true;
+            break; // success — stop, never run the same request again
+          } catch (e) {
+            const err = e as Error & { status?: number };
+            primaryErr = { status: err.status ?? 0, message: err.message };
             result = null as unknown as ProviderResult;
+            if (gi > 0) fallbackAttempted = true;
+            // Only try the second model for retryable errors; a 400/401/404
+            // (bad model, bad key) would fail the same way on the other model.
+            if (!isRetryable(err.status ?? 0, err.message)) break;
           }
-        } catch (e) {
-          const err = e as Error & { status?: number };
-          primaryErr = { status: err.status ?? 0, message: err.message };
-          result = null as unknown as ProviderResult;
         }
       } else if (primaryProvider === "groq" && !GROQ_KEY) {
         primaryErr = { status: 0, message: "GROQ_API_KEY not configured" };
@@ -2570,12 +2651,14 @@ Deno.serve(async (req: Request) => {
       }
 
       // 2a) Gemini fallback when Groq is the primary provider and failed.
-      // This mirrors the Groq-as-fallback path but in reverse: Groq primary ->
-      // Gemini fallback -> OpenRouter last resort.
+      // DISABLED in v22 (TEXT_GEMINI_FALLBACK = false): Gemini is failing
+      // upstream on essentially every call, and waiting up to 25s for it
+      // defeats the fast path. Text falls back Groq 20B <-> 120B only.
       let geminiFallbackErr: { status: number; message: string } | null = null;
       if (
         !result &&
         primaryErr &&
+        TEXT_GEMINI_FALLBACK &&
         primaryProvider === "groq" &&
         GEMINI_KEY &&
         Date.now() >= geminiCooldownUntil &&
@@ -2803,21 +2886,11 @@ Deno.serve(async (req: Request) => {
                 call: () => Promise<ProviderResult>;
               }> = [];
 
-              // Gemini follow-up (contents-based).
-              if (GEMINI_KEY) {
-                const geminiModel = result.provider === "gemini" ? result.model : "gemini-3.8-flash";
-                followProviders.push({
-                  name: "gemini",
-                  call: async () => {
-                    const fc = [
-                      ...contents,
-                      { role: "model", parts: [{ text: result.text }] },
-                      { role: "user", parts: [{ text: researchContext + citationInstruction }] },
-                    ];
-                    return callGemini(geminiModel, followSystem, fc, s.temperature, s.max_tokens);
-                  },
-                });
-              }
+              // Fast Response System (v22): NO Gemini follow-up. Gemini is
+              // failing upstream on essentially every call, and trying it
+              // here wastes up to 25s when the Groq follow-up already failed.
+              // If Groq's follow-up fails, the caller returns the search
+              // sources with a clear message instead of waiting on Gemini.
               // Groq follow-up (messages-based).
               if (GROQ_KEY) {
                 followProviders.push({
@@ -2946,6 +3019,8 @@ Deno.serve(async (req: Request) => {
                 web_search_performed: true,
                 sources,
                 usage: { pt: followUp.pt + result.pt, ct: followUp.ct, total: followUp.total + result.total, cost: estimateCost(followUp.model, followUp.pt + result.pt, followUp.ct) },
+                // Fast Response System (v22): per-request performance measurement.
+                timing: { ttft_ms: Date.now() - reqStart, total_ms: Date.now() - reqStart, fallback: fallbackAttempted },
               });
             } catch (e) {
               const err = e as Error & { status?: number };
@@ -3095,6 +3170,10 @@ Deno.serve(async (req: Request) => {
         scientific_claim_corrected: scanResult.corrected,
         image_dropped: imageDropped,
         usage: { pt: result.pt, ct: result.ct, total: result.total, cost: estimateCost(result.model, result.pt, result.ct) },
+        // Fast Response System (v22): per-request performance measurement.
+        // Non-streaming has no first-token event, so ttft = total (the user
+        // sees the answer all at once).
+        timing: { ttft_ms: Date.now() - reqStart, total_ms: Date.now() - reqStart, fallback: fallbackAttempted },
       });
     }
 
