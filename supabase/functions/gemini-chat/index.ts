@@ -344,13 +344,17 @@ const OLLAMA_TIMEOUT_MS = 30000;
 // is the correct Gemini vision model; its failures are quota/overload,
 // not a wrong model name.
 const GEMINI_VISION_MODEL = "gemini-3.8-flash";
-// Groq has NO usable vision model as of 2026-12-01 (verified live):
-// llama-3.2-11b-vision-preview decommissioned 2025-04-14, Llama 4 Scout
-// retired 2026-07-17, Llama 4 Maverick unavailable on this account.
-// The Groq vision attempt is kept (it fails fast with a clear error) so
-// the routing works again if Groq restores a vision model — only this
-// constant needs updating then.
-const GROQ_VISION_MODEL = "meta-llama/llama-4-scout-17b-16e-instruct";
+// Groq's CURRENT vision model (verified 2026-12-02, Groq Docs "Images and
+// Vision" + DVARA catalogue snapshot 2026-11-23): qwen/qwen3.8-27b — a 27B
+// multimodal model that processes both text and image inputs, with thinking
+// and instruct modes, tunable reasoning effort, tool use, and JSON mode.
+// The old model meta-llama/llama-4-scout-17b-16e-instruct is RETIRED
+// (Groq returns "model does not exist") and must NOT be used. Llama 4
+// Maverick is likewise unavailable, and llama-3.2-11b-vision-preview was
+// decommissioned 2025-04-14. qwen3.8-27b IS a reasoning (thinking) model,
+// so callGroqVision sets reasoning_effort="low" and a higher max_tokens
+// for it (see below) — a text-only model must NEVER be used for vision.
+const GROQ_VISION_MODEL = "qwen/qwen3.8-27b";
 
 async function callGemini(
   model: string,
@@ -413,6 +417,41 @@ async function callGemini(
     clearTimeout(to);
     if (signal) signal.removeEventListener("abort", onExternalAbort);
   }
+}
+
+// ---------- Gemini Vision with retry (exponential backoff) ----------
+// Gemini Vision often fails with 429 (rate limit / quota) or 503 (high
+// demand / overloaded). Those are TRANSIENT — a short wait and a retry
+// often succeeds. Retry up to 3 attempts with exponential backoff
+// (1s, 2s). Only 429 and 503 are retried: 504 (timeout) already consumed
+// the full 60s image timeout, so retrying it would exceed the function's
+// time budget; 400/401/403/404 are permanent (wrong model, bad key, bad
+// request) and must fail immediately. After all attempts fail, the last
+// error is thrown so the caller can fall back to Groq Vision.
+async function callGeminiVisionWithRetry(
+  model: string,
+  systemPrompt: string,
+  contents: Array<{ role: string; parts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }> }>,
+  temperature: number,
+  maxTokens: number
+): Promise<ProviderResult> {
+  const MAX_ATTEMPTS = 3;
+  let lastErr: Error & { status?: number } | null = null;
+  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+    try {
+      return await callGemini(model, systemPrompt, contents, temperature, maxTokens);
+    } catch (e) {
+      const err = e as Error & { status?: number };
+      lastErr = err;
+      const status = err.status ?? 0;
+      const retryable = status === 429 || status === 503;
+      if (!retryable || attempt === MAX_ATTEMPTS) throw err;
+      const delayMs = 1000 * Math.pow(2, attempt - 1); // 1s, then 2s
+      console.error(`[vision] Gemini Vision attempt ${attempt} failed (status=${status}); retrying in ${delayMs}ms`);
+      await new Promise((r) => setTimeout(r, delayMs));
+    }
+  }
+  throw lastErr!;
 }
 
 // ---------- Provider call: Groq (OpenAI-compatible chat completions) ----------
@@ -506,10 +545,16 @@ async function callGroq(
   }
 }
 
-// ---------- Provider call: Groq Vision (Llama 4 Scout, image_url parts) ----------
+// ---------- Provider call: Groq Vision (qwen/qwen3.8-27b, image_url parts) ----------
 // Groq's text models cannot see images. The vision model takes OpenAI-style
 // content parts: {type:"text"} + {type:"image_url", image_url:{url: dataUrl}}.
 // Returns a normal ProviderResult; throws with .status on HTTP/timeout errors.
+// qwen/qwen3.8-27b is a REASONING (thinking) model: without
+// reasoning_effort=low it may spend the output budget on internal reasoning
+// and return empty content (the same failure mode as gpt-oss). So reasoning
+// vision models get reasoning_effort="low" and a higher max_tokens floor
+// (4096, like the text path); non-reasoning vision models keep the 1000 cap
+// (Groq's per-minute output-token limit for non-reasoning models).
 async function callGroqVision(
   model: string,
   systemPrompt: string,
@@ -540,9 +585,21 @@ async function callGroqVision(
   const to = setTimeout(() => ctrl.abort(), GROQ_TIMEOUT_MS);
   const onExternalAbort = () => ctrl.abort();
   if (signal) signal.addEventListener("abort", onExternalAbort);
-  // Llama 4 Scout is a non-reasoning model: cap max_tokens at 1000 to stay
-  // under Groq's per-minute output-token limit for non-reasoning models.
-  const effectiveMaxTokens = Math.min(maxTokens, 1000);
+  // Reasoning vision models (qwen3.8-27b has a thinking mode) need a higher
+  // output-token floor and reasoning_effort="low" so the answer is produced
+  // instead of the budget being spent on internal reasoning. Non-reasoning
+  // vision models keep the 1000 cap (Groq per-minute output-token limit).
+  const isReasoningVisionModel = model.includes("qwen3") || model.includes("gpt-oss");
+  const effectiveMaxTokens = isReasoningVisionModel
+    ? Math.max(maxTokens, 4096)
+    : Math.min(maxTokens, 1000);
+  const visionRequestBody: Record<string, unknown> = {
+    model,
+    messages,
+    temperature,
+    max_tokens: effectiveMaxTokens,
+  };
+  if (isReasoningVisionModel) visionRequestBody.reasoning_effort = "low";
   try {
     const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
       method: "POST",
@@ -550,12 +607,7 @@ async function callGroqVision(
         "Content-Type": "application/json",
         Authorization: `Bearer ${GROQ_KEY}`,
       },
-      body: JSON.stringify({
-        model,
-        messages,
-        temperature,
-        max_tokens: effectiveMaxTokens,
-      }),
+      body: JSON.stringify(visionRequestBody),
       signal: ctrl.signal,
     });
     const data = await res.json();
@@ -568,7 +620,8 @@ async function callGroqVision(
     const choice = data?.choices?.[0];
     const finishReason = choice?.finish_reason ?? "stop";
     const msg = choice?.message ?? {};
-    const text = msg.content ?? "";
+    // Reasoning models may put output in reasoning_content; prefer content.
+    const text = msg.content ?? msg.reasoning_content ?? "";
     const usage = data?.usage ?? {};
     const pt = usage.prompt_tokens ?? 0;
     const ct = usage.completion_tokens ?? 0;
@@ -1914,6 +1967,42 @@ Deno.serve(async (req: Request) => {
     const appBuilderEnabled = settingsRow?.app_builder_enabled ?? true;
 
     const body = await req.json();
+
+    // ---- Diagnostic action: list Groq models (via the server-side key) ----
+    // GET /openai/v1/models requires the GROQ_API_KEY, which lives only in
+    // Supabase Secrets (never in chat, frontend, or source). This action
+    // calls it server-side and returns ONLY the public model IDs (no keys,
+    // no secrets) so the vision model can be verified as actually available
+    // on this account. Not a chat path — it returns before any chat logic.
+    if (body.action === "list_groq_models") {
+      if (!GROQ_KEY) {
+        return json({ error: "GROQ_API_KEY not configured" }, 500);
+      }
+      try {
+        const mRes = await fetch("https://api.groq.com/openai/v1/models", {
+          method: "GET",
+          headers: { Authorization: `Bearer ${GROQ_KEY}` },
+        });
+        const mData = await mRes.json().catch(() => ({}));
+        if (!mRes.ok) {
+          const msg = mData?.error?.message ?? `Groq models error ${mRes.status}`;
+          console.error(`[vision] list_groq_models failed: status=${mRes.status} message=${msg}`);
+          return json({ error: "Groq-এর model তালিকা আনা যায়নি।" }, 502);
+        }
+        const models = Array.isArray(mData?.data)
+          ? mData.data.map((m: { id?: string; owned_by?: string; created?: number }) => ({
+              id: String(m.id ?? ""),
+              owned_by: String(m.owned_by ?? ""),
+              created: typeof m.created === "number" ? m.created : null,
+            })).filter((m: { id: string }) => m.id)
+          : [];
+        return json({ models });
+      } catch (e) {
+        console.error(`[vision] list_groq_models error: ${(e as Error)?.message ?? e}`);
+        return json({ error: "Groq-এর model তালিকা আনা যায়নি।" }, 502);
+      }
+    }
+
     const mode: "chat" | "build" = body.mode ?? "chat";
 
     if (mode === "chat" && !chatEnabled) {
@@ -2188,21 +2277,60 @@ Deno.serve(async (req: Request) => {
         });
       }
 
+      // ---- Server-side image validation (defense in depth) ----
+      // The frontend also validates (20MB/file, 5 files), but a direct API
+      // call could send anything. Reject unsupported MIME types, oversized
+      // images, and malformed data URLs with a clear Bengali error BEFORE
+      // any provider is called. Only JPG/PNG/WEBP/GIF are accepted (both
+      // Gemini and Groq support them); HEIC/HEIF are not supported by the
+      // vision APIs. A filename alone is never enough — the real image
+      // content (dataUrl) must be present and valid.
+      const SUPPORTED_IMAGE_MIMES = new Set(["image/jpeg", "image/png", "image/webp", "image/gif"]);
+      const MAX_IMAGE_BYTES = 20 * 1024 * 1024; // 20 MB per image (matches frontend)
+      const MAX_IMAGES_PER_REQUEST = 5;
+      if (imageAttachments.length > MAX_IMAGES_PER_REQUEST) {
+        return json({
+          error: `একসাথে সর্বোচ্চ ${MAX_IMAGES_PER_REQUEST}টি ছবি পাঠানো যাবে।`,
+          error_code: "too_many_images",
+          retryable: false,
+        }, 400);
+      }
+      for (const img of imageAttachments) {
+        const mimeMatch = img.dataUrl.match(/^data:([^;]+);base64,/i);
+        const mime = (mimeMatch ? mimeMatch[1] : img.type || "").toLowerCase();
+        const commaIdx = img.dataUrl.indexOf(",");
+        const base64 = commaIdx >= 0 ? img.dataUrl.slice(commaIdx + 1) : img.dataUrl;
+        // base64 length * 3/4 approximates the decoded byte size.
+        const approxBytes = Math.floor(base64.replace(/\s/g, "").length * 3 / 4);
+        const hasValidDataUrl = mimeMatch !== null || (img.dataUrl.length > 0 && !img.dataUrl.startsWith("data:"));
+        if (
+          !hasValidDataUrl || !SUPPORTED_IMAGE_MIMES.has(mime) ||
+          !base64 || approxBytes === 0 || approxBytes > MAX_IMAGE_BYTES
+        ) {
+          return json({
+            error: "ছবিটি সমর্থিত নয় বা খুব বড়। JPG, PNG, WEBP বা GIF ছবি (সর্বোচ্চ ২০ MB) ব্যবহার করুন।",
+            error_code: "invalid_image",
+            retryable: false,
+          }, 400);
+        }
+      }
+
       // ---- VISION (image attachments) ----
       // Images need a vision-capable model. The normal dispatch below would
       // send them to the text-only primary (Groq gpt-oss-120b) or the Groq
       // fallback — both silently drop the image (the old image_dropped path).
-      // So for image requests: try Gemini Vision first (native inlineData),
-      // then the Groq vision model (image_url parts). Never send an image to
-      // a text-only model. If BOTH vision providers fail, return a clear
-      // error instead of a text-only answer that never saw the image.
+      // So for image requests: try Gemini Vision first (native inlineData,
+      // with exponential-backoff retry on 429/503), then the Groq vision
+      // model (image_url parts). Never send an image to a text-only model.
+      // If BOTH vision providers fail, return a clear Bengali error instead
+      // of a text-only answer that never saw the image.
       let visionHandled = false;
       if (imageAttachments.length > 0) {
         let geminiVisionErr: { status: number; message: string } | null = null;
         let groqVisionErr: { status: number; message: string } | null = null;
         if (GEMINI_KEY) {
           try {
-            const vr = await callGemini(
+            const vr = await callGeminiVisionWithRetry(
               GEMINI_VISION_MODEL, effectiveSystem, contents, s.temperature, s.max_tokens
             );
             if (!isGarbageResponse(vr)) {
@@ -2243,10 +2371,15 @@ Deno.serve(async (req: Request) => {
           groqVisionErr = { status: 0, message: "GROQ_API_KEY not configured" };
         }
         if (!visionHandled) {
-          const gReason = geminiVisionErr ? `Gemini Vision: ${geminiVisionErr.message}` : "Gemini Vision: অনুপলব্ধ";
-          const qReason = groqVisionErr ? `Groq Vision: ${groqVisionErr.message}` : "Groq Vision: অনুপলব্ধ";
+          // User-facing error: ONE clean Bengali message. The detailed
+          // provider errors are in the server logs (console.error above)
+          // and are NEVER shown to the user, and the two providers' errors
+          // are NEVER concatenated into one message. The frontend shows
+          // this message with a retry button (retryable: true).
           return json({
-            error: `ছবিটি দেখা যায়নি। ${gReason}। ${qReason}। অনুগ্রহ করে কিছুক্ষণ পরে আবার চেষ্টা করুন।`,
+            error: "ছবিটি দেখা যায়নি। ছবি বিশ্লেষণের সেবা এখন ব্যস্ত আছে। অনুগ্রহ করে কিছুক্ষণ পরে আবার চেষ্টা করুন।",
+            error_code: "vision_unavailable",
+            retryable: true,
           }, 502);
         }
       }
