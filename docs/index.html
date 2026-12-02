@@ -877,6 +877,7 @@
         sending: false,
         authMode: "login",
         lastFailedText: null,
+        lastFailedAttachments: null,
         abortCtrl: null,
         stopRequested: false,
         streamStarted: false,
@@ -1655,8 +1656,12 @@
           rb.addEventListener("click", function () {
             row.remove();
             var t = state.lastFailedText;
+            var atts = state.lastFailedAttachments;
             state.lastFailedText = null;
-            doSend(t, true);
+            state.lastFailedAttachments = null;
+            // Retry re-sends the failed attachments too (e.g. an image),
+            // so an image question is retried WITH the image, not as text-only.
+            doSend(t, true, atts);
           });
           bub.appendChild(rb);
         }
@@ -1954,6 +1959,7 @@
           state.sending = false;
           updateSendState();
           state.lastFailedText = text;
+          state.lastFailedAttachments = attachments || null;
           showErrorBubble("চ্যাট শুরু করা যায়নি। আবার চেষ্টা করুন।");
         });
       }
@@ -2058,6 +2064,7 @@
               hideTyping();
               if (!resp.ok) {
                 state.lastFailedText = userText;
+                state.lastFailedAttachments = attachments || null;
                 showErrorBubble("উত্তর আনা যায়নি। " + ((data && data.error) || ("সার্ভার ত্রুটি (" + resp.status + ")")));
                 return null;
               }
@@ -2067,6 +2074,7 @@
               }
               if (!replyText) {
                 state.lastFailedText = userText;
+                state.lastFailedAttachments = attachments || null;
                 showErrorBubble("AI কোনো উত্তর দেয়নি। আবার চেষ্টা করুন।");
                 return null;
               }
@@ -2087,6 +2095,7 @@
             hideTyping();
             if (state.stopRequested) { return null; }
             state.lastFailedText = userText;
+            state.lastFailedAttachments = attachments || null;
             if (timedOut) {
               showErrorBubble("সার্ভার উত্তর দেওয়ার আগেই সময় শেষ হয়ে গেছে — সংযোগ খুব ধীর। আবার চেষ্টা করুন।");
               return null;
@@ -2112,6 +2121,7 @@
           if (state.stopRequested) { return null; }
           console.warn(err);
           state.lastFailedText = userText;
+          state.lastFailedAttachments = attachments || null;
           showErrorBubble("সমস্যা হয়েছে। আবার চেষ্টা করুন।");
           return null;
         }).then(function () {
