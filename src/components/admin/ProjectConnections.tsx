@@ -7,8 +7,6 @@ import {
 const SUPABASE_URL = import.meta.env.VITE_SUPABASE_URL as string | undefined;
 const SUPABASE_ANON_KEY = import.meta.env.VITE_SUPABASE_ANON_KEY as string | undefined;
 
-const FALLBACK_REF = "dckptkibasswiqupmano";
-
 function extractProjectRef(url?: string): string | null {
   if (!url) return null;
   try {
@@ -55,7 +53,7 @@ export default function ProjectConnections() {
   const urlPresent = Boolean(SUPABASE_URL);
   const anonKeyPresent = Boolean(SUPABASE_ANON_KEY);
   const parsedRef = useMemo(() => extractProjectRef(SUPABASE_URL), []);
-  const ref = parsedRef ?? FALLBACK_REF;
+  const ref = parsedRef;
   const [copied, setCopied] = useState(false);
 
   const checks = [urlPresent, anonKeyPresent, Boolean(parsedRef)];
@@ -63,6 +61,7 @@ export default function ProjectConnections() {
   const allPassed = passed === checks.length;
 
   const copyRef = async () => {
+    if (!ref) return;
     try {
       await navigator.clipboard.writeText(ref);
       setCopied(true);
@@ -121,7 +120,7 @@ export default function ProjectConnections() {
       <Section title="Project Reference" icon={KeyRound}>
         <div className="flex items-center justify-between gap-3">
           <code className="text-sm font-mono text-slate-200 bg-slate-950/50 px-3 py-2 rounded-lg border border-slate-800 break-all">
-            {ref}
+            {ref ?? "Not identified"}
           </code>
           <button
             onClick={copyRef}
@@ -139,12 +138,12 @@ export default function ProjectConnections() {
       <Section title="Find Original Account" icon={Info}>
         <ol className="space-y-3 text-sm text-slate-300 list-decimal list-inside">
           <li>
-            Sign in to <a className="text-sky-400 underline" href="https://supabase.com/dashboard" target="_blank" rel="noopener noreferrer">supabase.com/dashboard</a> with each Google account you may have used. The owner account lists project <span className="font-mono">{ref}</span>.
+            Sign in to <a className="text-sky-400 underline" href="https://supabase.com/dashboard" target="_blank" rel="noopener noreferrer">supabase.com/dashboard</a> with each Google account you may have used. The owner account lists project <span className="font-mono">{ref ?? "—"}</span>.
           </li>
           <li>
             Sign in to <a className="text-sky-400 underline" href="https://bolt.new" target="_blank" rel="noopener noreferrer">bolt.new</a> with each Google account. The owner account has the Rayyan AI project (ID 72130885).
           </li>
-          <li>Search your inbox for "Supabase", "Bolt", or <span className="font-mono">{ref}</span>.</li>
+          <li>Search your inbox for "Supabase", "Bolt", or <span className="font-mono">{ref ?? "—"}</span>.</li>
           <li>Check browser history for visits to supabase.com or bolt.new around October 2026.</li>
         </ol>
         <p className="text-xs text-slate-500 mt-3">
