@@ -1,7 +1,7 @@
 # wrangler.toml — Rayyan AI Preview Worker (Cloudflare Workers Static Assets + proxy)
 # Scope: Preview only (branch build-test/preview-01, project yykeusyzjmdguimyztkj).
 # DO NOT deploy without MD's separate approval.
-name = "rayyan-ai"
+name = "rayyan-ai-worker"
 main = "workers/index.ts"
 compatibility_date = "2026-12-04"
 workers_dev = true
