@@ -2,11 +2,11 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>Cookie Test — __Host- + Partitioned</title>
+<title>Cookie Test — __Host- + Partitioned (with plain-cookie control)</title>
 <style>body{font-family:sans-serif;margin:2em}pre{background:#f4f4f4;padding:1em;white-space:pre-wrap}#verdict{font-size:2em;font-weight:bold}</style>
 </head>
 <body>
-<h1>Cookie Test — __Host-rayyan_test + Partitioned</h1>
+<h1>Cookie Test — Partitioned vs plain third-party cookie</h1>
 <p>Origin: <span id="origin"></span></p>
 <p id="verdict">RUNNING…</p>
 <pre id="log"></pre>
@@ -18,7 +18,7 @@ document.getElementById("origin").textContent = location.origin;
 function log(x){ logEl.textContent += x + "\n"; }
 async function run(){
   try{
-    log("1) POST set (credentials:include) …");
+    log("1) POST set (credentials:include) — sets Partitioned + plain cookie …");
     const r1 = await fetch(FN, {method:"POST", credentials:"include",
       headers:{"Content-Type":"application/json"}, body: JSON.stringify({action:"set"})});
     const j1 = await r1.json();
@@ -28,11 +28,19 @@ async function run(){
       headers:{"Content-Type":"application/json"}, body: JSON.stringify({action:"check"})});
     const j2 = await r2.json();
     log("   check status=" + r2.status + " body=" + JSON.stringify(j2));
-    if (j2.cookie_present === true) {
-      verdictEl.textContent = "VERDICT: PASS — cookie was sent back on check";
+    const p = j2.partitioned_present === true;
+    const c = j2.plain_present === true;
+    if (p && !c) {
+      verdictEl.textContent = "VERDICT: PASS — Partitioned cookie sent back, plain third-party cookie blocked (browser blocks third-party cookies, Partitioned works under Block)";
       verdictEl.style.color = "green";
+    } else if (p && c) {
+      verdictEl.textContent = "VERDICT: INCONCLUSIVE — both cookies sent back (browser allows third-party cookies; cannot tell if Partitioned works under Block)";
+      verdictEl.style.color = "orange";
+    } else if (!p && !c) {
+      verdictEl.textContent = "VERDICT: FAIL — neither cookie sent back";
+      verdictEl.style.color = "red";
     } else {
-      verdictEl.textContent = "VERDICT: FAIL — cookie NOT sent back on check";
+      verdictEl.textContent = "VERDICT: FAIL — Partitioned NOT sent back but plain WAS (unexpected)";
       verdictEl.style.color = "red";
     }
   }catch(e){
