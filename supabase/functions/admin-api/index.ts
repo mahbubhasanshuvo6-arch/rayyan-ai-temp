@@ -5,14 +5,28 @@
 //   1. Every request (except /setup and /setup-status) requires a valid
 //      Supabase JWT. We verify it via getUser() with the service-role client.
 //   2. The user must have app_metadata.is_admin = true (server-controlled).
-//   3. Fine-grained authorization uses the admin_users table (role column):
+//      user_metadata and anything the client sends are never trusted.
+//   3. Fine-grained authorization uses the admin_users table (role column)
+//      when it exists; when it does not exist, the role falls back to the
+//      server-verified app_metadata.admin_role (super_admin/admin/support,
+//      defaulting to "admin").
 //      - super_admin: full access including user/role management
 //      - admin: stats, settings, projects, memory, knowledge, usage
 //      - support: read-only access to stats, usage, and audit logs
-//   4. Role mutations (grant/revoke/suspend) require super_admin and are
-//      performed via SECURITY DEFINER SQL functions that check the caller.
-//   5. All sensitive actions are logged to admin_events with actor, action,
-//      target, and outcome.
+//   4. Role mutations (grant/revoke) require super_admin and are performed
+//      directly with the service-role client (Auth Admin API + profiles);
+//      suspension is unavailable without the admin_users table and returns
+//      a clear error. Self-modification is blocked.
+//   5. All sensitive actions are logged to audit_logs with actor, action,
+//      target, and outcome (the log_admin_event RPC does not exist here).
+//
+// Live-schema notes (this project has no admin_users, admin_events,
+// api_usage_logs, memory_entries, knowledge_entries tables and no
+// admin_stats / grant_admin_role / revoke_admin_role / set_admin_suspended
+// / log_admin_event RPCs): stats are counted directly, memory reads the
+// "memories" table, knowledge reads "knowledge_items", usage reads
+// "usage_logs", and audit events read "audit_logs". Sections whose data
+// cannot be read return a clear error, never fake data.
 
 import { createClient } from "npm:@supabase/supabase-js@2.57.4";
 
@@ -77,8 +91,14 @@ Deno.serve(async (req: Request) => {
     const isAdminClaim = (user.app_metadata?.is_admin as boolean) === true;
     if (!isAdminClaim) return json({ error: "Forbidden" }, 403);
 
-    // Resolve the caller's role from admin_users table.
-    const authUser = await resolveAdminUser(adminClient, user.id, user.email ?? "");
+    // Resolve the caller's role (admin_users table, with a safe fallback
+    // to server-verified app_metadata when that table does not exist).
+    const authUser = await resolveAdminUser(
+      adminClient,
+      user.id,
+      user.email ?? "",
+      (user.app_metadata ?? {}) as Record<string, unknown>
+    );
     if (!authUser || authUser.suspended) {
       return json({ error: "Forbidden: admin account is suspended or not recognized" }, 403);
     }
@@ -86,10 +106,35 @@ Deno.serve(async (req: Request) => {
     const role = authUser.role;
 
     // ---- STATS (admin, support) ----
+    // The admin_stats RPC does not exist on this project, so the counts
+    // are computed directly from the tables that do exist. If any count
+    // query fails, a clear error is returned instead of fake numbers.
     if (path === "/stats" && req.method === "GET") {
       if (role === "support" || role === "admin" || role === "super_admin") {
-        const { data } = await adminClient.rpc("admin_stats");
-        return json({ stats: data, role });
+        const dayStart = new Date();
+        dayStart.setUTCHours(0, 0, 0, 0);
+        const todayIso = dayStart.toISOString();
+        const counts = await Promise.all([
+          adminClient.from("chat_threads").select("id", { count: "exact", head: true }),
+          adminClient.from("chat_messages").select("id", { count: "exact", head: true }),
+          adminClient.from("projects").select("id", { count: "exact", head: true }),
+          adminClient.from("usage_logs").select("id", { count: "exact", head: true }),
+          adminClient.from("usage_logs").select("id", { count: "exact", head: true }).gte("created_at", todayIso),
+          adminClient.from("error_logs").select("id", { count: "exact", head: true }).gte("created_at", todayIso),
+        ]);
+        const failed = counts.find((c) => c.error);
+        if (failed) {
+          return json({ error: "Dashboard statistics are unavailable: a required table could not be read." }, 400);
+        }
+        const stats = {
+          total_threads: counts[0].count ?? 0,
+          total_messages: counts[1].count ?? 0,
+          total_projects: counts[2].count ?? 0,
+          total_api_calls: counts[3].count ?? 0,
+          calls_today: counts[4].count ?? 0,
+          errors_today: counts[5].count ?? 0,
+        };
+        return json({ stats, role });
       }
       return json({ error: "Forbidden" }, 403);
     }
@@ -134,13 +179,7 @@ Deno.serve(async (req: Request) => {
         .select()
         .maybeSingle();
       if (error) return json({ error: "Update failed" }, 400);
-      await adminClient.rpc("log_admin_event", {
-        p_action: "update_settings",
-        p_detail: JSON.stringify(patch) as unknown as never,
-        p_target: "app_settings",
-        p_target_type: "config",
-        p_outcome: "success",
-      });
+      await logAdminEvent(adminClient, authUser.id, role, "update_settings", "app_settings", "config", "success", patch);
       return json({ settings: data });
     }
 
@@ -190,9 +229,12 @@ Deno.serve(async (req: Request) => {
       if (role !== "admin" && role !== "super_admin") {
         return json({ error: "Forbidden" }, 403);
       }
+      // NOTE: the "generated_files" relation does not exist on this
+      // project (project files live in project_files), so the embed
+      // is dropped; the frontend does not use the file count.
       const { data, error } = await adminClient
         .from("projects")
-        .select("*, generated_files(count)")
+        .select("*")
         .order("created_at", { ascending: false })
         .limit(100);
       if (error) return json({ error: "Failed to load projects" }, 400);
@@ -207,13 +249,7 @@ Deno.serve(async (req: Request) => {
       const id = path.split("/")[2];
       const { error } = await adminClient.from("projects").delete().eq("id", id);
       if (error) return json({ error: "Delete failed" }, 400);
-      await adminClient.rpc("log_admin_event", {
-        p_action: "delete_project",
-        p_detail: JSON.stringify({ id }) as unknown as never,
-        p_target: id,
-        p_target_type: "project",
-        p_outcome: "success",
-      });
+      await logAdminEvent(adminClient, authUser.id, role, "delete_project", id, "project", "success", { id });
       return json({ ok: true });
     }
 
@@ -222,13 +258,25 @@ Deno.serve(async (req: Request) => {
       if (role !== "admin" && role !== "super_admin") {
         return json({ error: "Forbidden" }, 403);
       }
+      // The live table is "memories" (memory_entries does not exist).
+      // owner_label/thread_id have no column here, so they are null.
       const { data, error } = await adminClient
-        .from("memory_entries")
-        .select("id, user_id, owner_label, thread_id, content, created_at")
+        .from("memories")
+        .select("id, user_id, kind, content, created_at")
         .order("created_at", { ascending: false })
         .limit(200);
       if (error) return json({ error: "Failed to load memory entries" }, 400);
-      return json({ entries: data });
+      return json({
+        entries: (data ?? []).map((m) => ({
+          id: m.id,
+          user_id: m.user_id,
+          owner_label: null,
+          thread_id: null,
+          content: m.content,
+          kind: m.kind,
+          created_at: m.created_at,
+        })),
+      });
     }
 
     // ---- DELETE MEMORY ENTRY (admin, super_admin) ----
@@ -238,17 +286,11 @@ Deno.serve(async (req: Request) => {
       }
       const id = path.split("/")[2];
       const { error } = await adminClient
-        .from("memory_entries")
+        .from("memories")
         .delete()
         .eq("id", id);
       if (error) return json({ error: "Delete failed" }, 400);
-      await adminClient.rpc("log_admin_event", {
-        p_action: "delete_memory",
-        p_detail: JSON.stringify({ id }) as unknown as never,
-        p_target: id,
-        p_target_type: "memory",
-        p_outcome: "success",
-      });
+      await logAdminEvent(adminClient, authUser.id, role, "delete_memory", id, "memory", "success", { id });
       return json({ ok: true });
     }
 
@@ -257,15 +299,9 @@ Deno.serve(async (req: Request) => {
       if (role !== "super_admin") {
         return json({ error: "Forbidden: only super admins can clear all memory" }, 403);
       }
-      const { error } = await adminClient.from("memory_entries").delete().neq("id", "00000000-0000-0000-0000-000000000000");
+      const { error } = await adminClient.from("memories").delete().neq("id", "00000000-0000-0000-0000-000000000000");
       if (error) return json({ error: "Clear failed" }, 400);
-      await adminClient.rpc("log_admin_event", {
-        p_action: "clear_all_memory",
-        p_detail: null,
-        p_target: "memory_entries",
-        p_target_type: "table",
-        p_outcome: "success",
-      });
+      await logAdminEvent(adminClient, authUser.id, role, "clear_all_memory", "memories", "table", "success", null);
       return json({ ok: true });
     }
 
@@ -274,13 +310,38 @@ Deno.serve(async (req: Request) => {
       if (role !== "admin" && role !== "super_admin") {
         return json({ error: "Forbidden" }, 403);
       }
+      // The live table is "knowledge_items" (knowledge_entries does not
+      // exist). Fields with no column here (tags, is_shared, visibility,
+      // document/chunk ids, owner_label, thread_id) are returned as
+      // honest empty/null values, never invented.
       const { data, error } = await adminClient
-        .from("knowledge_entries")
-        .select("id, user_id, owner_label, thread_id, title, content, tags, source, category, visibility, is_shared, document_id, chunk_index, total_chunks, created_at, updated_at")
+        .from("knowledge_items")
+        .select("id, user_id, title, subject, level, content, source_url, progress_percent, created_at, updated_at")
         .order("created_at", { ascending: false })
         .limit(200);
       if (error) return json({ error: "Failed to load knowledge entries" }, 400);
-      return json({ entries: data });
+      return json({
+        entries: (data ?? []).map((k) => ({
+          id: k.id,
+          user_id: k.user_id,
+          owner_label: null,
+          thread_id: null,
+          title: k.title,
+          content: k.content,
+          tags: [],
+          source: k.source_url,
+          category: k.subject,
+          visibility: "private",
+          is_shared: false,
+          document_id: null,
+          chunk_index: null,
+          total_chunks: null,
+          level: k.level,
+          progress_percent: k.progress_percent,
+          created_at: k.created_at,
+          updated_at: k.updated_at,
+        })),
+      });
     }
 
     // ---- ADD SHARED KNOWLEDGE ENTRY (admin, super_admin) ----
@@ -300,28 +361,25 @@ Deno.serve(async (req: Request) => {
       if (!title || !content) {
         return json({ error: "Title and content are required." }, 400);
       }
+      // knowledge_items has no tags/visibility/is_shared columns, so
+      // only the mappable fields are stored (title, content, subject,
+      // source_url); the rest are intentionally not saved.
       const { data, error } = await adminClient
-        .from("knowledge_entries")
+        .from("knowledge_items")
         .insert({
+          user_id: authUser.id,
           title,
           content,
-          tags,
-          source,
-          category,
-          visibility,
-          is_shared: isShared,
+          subject: category,
+          source_url: source,
+          level: "intermediate",
+          progress_percent: 0,
         })
         .select()
         .maybeSingle();
       if (error) return json({ error: "Insert failed." }, 400);
-      await adminClient.rpc("log_admin_event", {
-        p_action: "add_knowledge",
-        p_detail: JSON.stringify({ title, is_shared: isShared }) as unknown as never,
-        p_target: data?.id ?? "",
-        p_target_type: "knowledge",
-        p_outcome: "success",
-      });
-      return json({ entry: data });
+      await logAdminEvent(adminClient, authUser.id, role, "add_knowledge", data?.id ?? "", "knowledge", "success", { title, is_shared: isShared });
+      return json({ entry: data ? { id: data.id, user_id: data.user_id, owner_label: null, thread_id: null, title: data.title, content: data.content, tags: [], source: data.source_url, category: data.subject, visibility: "private", is_shared: false, document_id: null, chunk_index: null, total_chunks: null, level: data.level, progress_percent: data.progress_percent, created_at: data.created_at, updated_at: data.updated_at } : null });
     }
 
     // ---- EDIT KNOWLEDGE ENTRY (admin, super_admin) ----
@@ -334,31 +392,20 @@ Deno.serve(async (req: Request) => {
       const patch: Record<string, unknown> = {};
       if (typeof body.title === "string") patch.title = body.title.trim().slice(0, 200);
       if (typeof body.content === "string") patch.content = body.content.trim().slice(0, 50000);
-      if (typeof body.source === "string") patch.source = body.source.trim().slice(0, 64);
-      if (typeof body.category === "string") patch.category = body.category.trim().slice(0, 64);
-      if (typeof body.is_shared === "boolean") {
-        patch.is_shared = body.is_shared;
-        patch.visibility = body.is_shared ? "shared" : "private";
-      }
-      if (Array.isArray(body.tags)) {
-        patch.tags = body.tags.filter((t: unknown) => typeof t === "string").map((t: string) => String(t).slice(0, 64)).slice(0, 20);
-      }
+      if (typeof body.source === "string") patch.source_url = body.source.trim().slice(0, 64);
+      if (typeof body.category === "string") patch.subject = body.category.trim().slice(0, 64);
+      // NOTE: tags / is_shared have no column in knowledge_items and are
+      // intentionally not stored.
       patch.updated_at = new Date().toISOString();
       const { data, error } = await adminClient
-        .from("knowledge_entries")
+        .from("knowledge_items")
         .update(patch)
         .eq("id", id)
         .select()
         .maybeSingle();
       if (error) return json({ error: "Update failed." }, 400);
-      await adminClient.rpc("log_admin_event", {
-        p_action: "edit_knowledge",
-        p_detail: JSON.stringify(patch) as unknown as never,
-        p_target: id,
-        p_target_type: "knowledge",
-        p_outcome: "success",
-      });
-      return json({ entry: data });
+      await logAdminEvent(adminClient, authUser.id, role, "edit_knowledge", id, "knowledge", "success", patch);
+      return json({ entry: data ? { id: data.id, user_id: data.user_id, owner_label: null, thread_id: null, title: data.title, content: data.content, tags: [], source: data.source_url, category: data.subject, visibility: "private", is_shared: false, document_id: null, chunk_index: null, total_chunks: null, level: data.level, progress_percent: data.progress_percent, created_at: data.created_at, updated_at: data.updated_at } : null });
     }
 
     // ---- DELETE KNOWLEDGE ENTRY (admin, super_admin) ----
@@ -368,17 +415,11 @@ Deno.serve(async (req: Request) => {
       }
       const id = path.split("/")[2];
       const { error } = await adminClient
-        .from("knowledge_entries")
+        .from("knowledge_items")
         .delete()
         .eq("id", id);
       if (error) return json({ error: "Delete failed" }, 400);
-      await adminClient.rpc("log_admin_event", {
-        p_action: "delete_knowledge",
-        p_detail: JSON.stringify({ id }) as unknown as never,
-        p_target: id,
-        p_target_type: "knowledge",
-        p_outcome: "success",
-      });
+      await logAdminEvent(adminClient, authUser.id, role, "delete_knowledge", id, "knowledge", "success", { id });
       return json({ ok: true });
     }
 
@@ -387,15 +428,9 @@ Deno.serve(async (req: Request) => {
       if (role !== "super_admin") {
         return json({ error: "Forbidden: only super admins can clear all knowledge" }, 403);
       }
-      const { error } = await adminClient.from("knowledge_entries").delete().neq("id", "00000000-0000-0000-0000-000000000000");
+      const { error } = await adminClient.from("knowledge_items").delete().neq("id", "00000000-0000-0000-0000-000000000000");
       if (error) return json({ error: "Clear failed" }, 400);
-      await adminClient.rpc("log_admin_event", {
-        p_action: "clear_all_knowledge",
-        p_detail: null,
-        p_target: "knowledge_entries",
-        p_target_type: "table",
-        p_outcome: "success",
-      });
+      await logAdminEvent(adminClient, authUser.id, role, "clear_all_knowledge", "knowledge_items", "table", "success", null);
       return json({ ok: true });
     }
 
@@ -408,13 +443,21 @@ Deno.serve(async (req: Request) => {
       const perPage = 50;
       const from = (page - 1) * perPage;
       const to = from + perPage - 1;
+      // The live table is "usage_logs" (api_usage_logs does not exist).
+      // total_tokens is derived (prompt + completion); feature is the
+      // endpoint that was called. Both are real values, never invented.
       const { data, error, count } = await adminClient
-        .from("api_usage_logs")
+        .from("usage_logs")
         .select("*", { count: "exact" })
         .order("created_at", { ascending: false })
         .range(from, to);
       if (error) return json({ error: "Failed to load usage logs" }, 400);
-      return json({ logs: data, total: count, page, perPage });
+      const logs = (data ?? []).map((l) => ({
+        ...l,
+        total_tokens: (l.prompt_tokens ?? 0) + (l.completion_tokens ?? 0),
+        feature: l.endpoint ?? null,
+      }));
+      return json({ logs, total: count, page, perPage });
     }
 
     // ---- AUDIT EVENTS (admin, support) ----
@@ -422,12 +465,28 @@ Deno.serve(async (req: Request) => {
       if (role !== "admin" && role !== "super_admin" && role !== "support") {
         return json({ error: "Forbidden" }, 403);
       }
-      const { data } = await adminClient
-        .from("admin_events")
+      // The live table is "audit_logs" (admin_events does not exist).
+      // outcome comes from the log metadata when present, otherwise
+      // "success" (audit rows record actions that happened).
+      const { data, error } = await adminClient
+        .from("audit_logs")
         .select("*")
         .order("created_at", { ascending: false })
         .limit(100);
-      return json({ events: data });
+      if (error) return json({ error: "Failed to load audit logs" }, 400);
+      const events = (data ?? []).map((a) => ({
+        id: a.id,
+        action: a.action,
+        target_type: a.entity_type,
+        target: a.entity_id,
+        admin_id: a.user_id,
+        outcome:
+          a.metadata && typeof a.metadata === "object" && "outcome" in (a.metadata as Record<string, unknown>)
+            ? String((a.metadata as Record<string, unknown>).outcome)
+            : "success",
+        created_at: a.created_at,
+      }));
+      return json({ events });
     }
 
     // ---- USERS LIST (super_admin only) ----
@@ -473,7 +532,9 @@ Deno.serve(async (req: Request) => {
         last_sign_in_at: u.last_sign_in_at,
         banned: u.banned_until !== null && u.banned_until !== undefined,
         is_admin: (u.app_metadata?.is_admin as boolean) === true,
-        admin_role: adminRoles[u.id]?.role ?? null,
+        // admin_users does not exist on this project, so fall back to
+        // the server-verified app_metadata role for display.
+        admin_role: adminRoles[u.id]?.role ?? ((u.app_metadata?.admin_role as string) ?? null),
         admin_suspended: adminRoles[u.id]?.suspended ?? false,
       }));
 
@@ -495,32 +556,26 @@ Deno.serve(async (req: Request) => {
       if (targetUserId === authUser.id) {
         return json({ error: "Cannot modify your own role" }, 400);
       }
-      // Call the SECURITY DEFINER function.
-      const { error: fe } = await adminClient.rpc("grant_admin_role", {
-        p_target_user_id: targetUserId,
-        p_role: targetRole,
+      // The grant_admin_role RPC does not exist on this project, so the
+      // grant is performed directly (server-side, service-role client):
+      // 1) merge the admin flags into the target's app_metadata
+      //    (merge, never replace, so provider info is kept),
+      // 2) set the profile role (DB-level admin for RLS is_admin()),
+      // 3) best-effort record in admin_users if that table exists.
+      const { data: target, error: te } = await adminClient.auth.admin.getUserById(targetUserId);
+      if (te || !target?.user) return json({ error: "User not found." }, 400);
+      const nextMeta: Record<string, unknown> = {
+        ...((target.user.app_metadata ?? {}) as Record<string, unknown>),
+      };
+      nextMeta["is_admin"] = true;
+      nextMeta["admin_role"] = targetRole;
+      const { error: ue } = await adminClient.auth.admin.updateUserById(targetUserId, {
+        app_metadata: nextMeta,
       });
-      if (fe) {
-        await adminClient.rpc("log_admin_event", {
-          p_action: "grant_admin_role",
-          p_detail: JSON.stringify({ target: targetUserId, role: targetRole }) as unknown as never,
-          p_target: targetUserId,
-          p_target_type: "user",
-          p_outcome: "failed",
-        });
-        return json({ error: "Failed to grant admin role." }, 400);
-      }
-      // Set app_metadata.is_admin = true on the auth user.
-      await adminClient.auth.admin.updateUserById(targetUserId, {
-        app_metadata: { is_admin: true },
-      });
-      await adminClient.rpc("log_admin_event", {
-        p_action: "grant_admin_role",
-        p_detail: JSON.stringify({ target: targetUserId, role: targetRole }) as unknown as never,
-        p_target: targetUserId,
-        p_target_type: "user",
-        p_outcome: "success",
-      });
+      if (ue) return json({ error: "Failed to grant admin role." }, 400);
+      await adminClient.from("profiles").update({ role: "admin" }).eq("id", targetUserId);
+      await adminClient.from("admin_users").upsert({ user_id: targetUserId, role: targetRole, suspended: false });
+      await logAdminEvent(adminClient, authUser.id, role, "grant_admin_role", targetUserId, "user", "success", { role: targetRole });
       return json({ ok: true });
     }
 
@@ -535,30 +590,22 @@ Deno.serve(async (req: Request) => {
       if (targetUserId === authUser.id) {
         return json({ error: "Cannot revoke your own admin role" }, 400);
       }
-      const { error: fe } = await adminClient.rpc("revoke_admin_role", {
-        p_target_user_id: targetUserId,
+      // The revoke_admin_role RPC does not exist on this project, so the
+      // revoke is performed directly (server-side, service-role client).
+      const { data: target, error: te } = await adminClient.auth.admin.getUserById(targetUserId);
+      if (te || !target?.user) return json({ error: "User not found." }, 400);
+      const nextMeta: Record<string, unknown> = {
+        ...((target.user.app_metadata ?? {}) as Record<string, unknown>),
+      };
+      delete nextMeta["admin_role"];
+      nextMeta["is_admin"] = false;
+      const { error: ue } = await adminClient.auth.admin.updateUserById(targetUserId, {
+        app_metadata: nextMeta,
       });
-      if (fe) {
-        await adminClient.rpc("log_admin_event", {
-          p_action: "revoke_admin_role",
-          p_detail: JSON.stringify({ target: targetUserId }) as unknown as never,
-          p_target: targetUserId,
-          p_target_type: "user",
-          p_outcome: "failed",
-        });
-        return json({ error: "Failed to revoke admin role." }, 400);
-      }
-      // Remove is_admin from app_metadata.
-      await adminClient.auth.admin.updateUserById(targetUserId, {
-        app_metadata: { is_admin: false },
-      });
-      await adminClient.rpc("log_admin_event", {
-        p_action: "revoke_admin_role",
-        p_detail: JSON.stringify({ target: targetUserId }) as unknown as never,
-        p_target: targetUserId,
-        p_target_type: "user",
-        p_outcome: "success",
-      });
+      if (ue) return json({ error: "Failed to revoke admin role." }, 400);
+      await adminClient.from("profiles").update({ role: "user" }).eq("id", targetUserId);
+      await adminClient.from("admin_users").delete().eq("user_id", targetUserId);
+      await logAdminEvent(adminClient, authUser.id, role, "revoke_admin_role", targetUserId, "user", "success", {});
       return json({ ok: true });
     }
 
@@ -574,28 +621,11 @@ Deno.serve(async (req: Request) => {
       if (targetUserId === authUser.id) {
         return json({ error: "Cannot suspend your own account" }, 400);
       }
-      const { error: fe } = await adminClient.rpc("set_admin_suspended", {
-        p_target_user_id: targetUserId,
-        p_suspended: suspended,
-      });
-      if (fe) {
-        await adminClient.rpc("log_admin_event", {
-          p_action: "set_admin_suspended",
-          p_detail: JSON.stringify({ target: targetUserId, suspended }) as unknown as never,
-          p_target: targetUserId,
-          p_target_type: "user",
-          p_outcome: "failed",
-        });
-        return json({ error: "Failed to update suspension status." }, 400);
-      }
-      await adminClient.rpc("log_admin_event", {
-        p_action: "set_admin_suspended",
-        p_detail: JSON.stringify({ target: targetUserId, suspended }) as unknown as never,
-        p_target: targetUserId,
-        p_target_type: "user",
-        p_outcome: "success",
-      });
-      return json({ ok: true });
+      // Suspension cannot be stored: the set_admin_suspended RPC and the
+      // admin_users table (where "suspended" lives) do not exist on this
+      // project. Return a clear error instead of pretending it worked.
+      // Use Ban (auth-level) to block an account instead.
+      return json({ error: `Suspension (${suspended ? "suspend" : "unsuspend"}) is unavailable: the admin_users table does not exist on this project. Use Ban to block an account.` }, 400);
     }
 
     // ---- BAN / UNBAN USER (super_admin only — auth-level ban) ----
@@ -616,13 +646,7 @@ Deno.serve(async (req: Request) => {
       if (be) {
         return json({ error: "Failed to update ban status" }, 400);
       }
-      await adminClient.rpc("log_admin_event", {
-        p_action: banned ? "ban_user" : "unban_user",
-        p_detail: JSON.stringify({ target: targetUserId }) as unknown as never,
-        p_target: targetUserId,
-        p_target_type: "user",
-        p_outcome: "success",
-      });
+      await logAdminEvent(adminClient, authUser.id, role, banned ? "ban_user" : "unban_user", targetUserId, "user", "success", { target: targetUserId });
       return json({ ok: true });
     }
 
@@ -657,13 +681,7 @@ Deno.serve(async (req: Request) => {
       }
       const { error } = await adminClient.from("user_documents").delete().eq("id", id);
       if (error) return json({ error: "Delete failed." }, 400);
-      await adminClient.rpc("log_admin_event", {
-        p_action: "delete_document",
-        p_detail: JSON.stringify({ id }) as unknown as never,
-        p_target: id,
-        p_target_type: "document",
-        p_outcome: "success",
-      });
+      await logAdminEvent(adminClient, authUser.id, role, "delete_document", id, "document", "success", { id });
       return json({ ok: true });
     }
 
@@ -676,13 +694,23 @@ Deno.serve(async (req: Request) => {
   }
 });
 
-// Resolve the caller's admin role from the admin_users table.
-// If the user has is_admin=true in app_metadata but isn't in admin_users
-// yet (e.g. the original admin from setup), seed them as super_admin.
+// Resolve the caller's admin role.
+// Primary source: the admin_users table (role + suspended).
+// Fallback: the server-verified app_metadata from Supabase Auth.
+//   The admin_users table does not exist on this project, so a lookup
+//   there fails. In that case we trust ONLY app_metadata, which comes
+//   from getUser() with the service-role client — it is server-controlled
+//   and the user cannot change it. user_metadata and anything the client
+//   sends are never trusted here.
+//   This function is only reached after app_metadata.is_admin === true
+//   was verified, so the fallback only decides WHICH admin role applies.
+//   A missing/invalid admin_role in metadata defaults to "admin"
+//   (least privilege); "super_admin" is never assumed.
 async function resolveAdminUser(
   client: ReturnType<typeof createClient>,
   userId: string,
-  email: string
+  email: string,
+  appMetadata: Record<string, unknown>
 ): Promise<AuthUser | null> {
   const { data, error } = await client
     .from("admin_users")
@@ -690,9 +718,7 @@ async function resolveAdminUser(
     .eq("user_id", userId)
     .maybeSingle();
 
-  if (error) return null;
-
-  if (data) {
+  if (!error && data) {
     return {
       id: userId,
       email,
@@ -701,13 +727,17 @@ async function resolveAdminUser(
     };
   }
 
-  // The user has is_admin=true but isn't in admin_users. This is the
-  // original admin from the setup flow — seed them as super_admin.
-  const { error: ie } = await client
-    .from("admin_users")
-    .insert({ user_id: userId, role: "super_admin" });
+  if (!error && !data) {
+    // Table exists but the user is not in it: seed as super_admin
+    // (the original admin from the setup flow).
+    const { error: ie } = await client
+      .from("admin_users")
+      .insert({ user_id: userId, role: "super_admin" });
 
-  if (ie) {
+    if (!ie) {
+      return { id: userId, email, role: "super_admin", suspended: false };
+    }
+
     // Insert may have failed due to a race; try to read again.
     const { data: retry } = await client
       .from("admin_users")
@@ -722,15 +752,46 @@ async function resolveAdminUser(
         suspended: retry.suspended as boolean,
       };
     }
-    return null;
+    // Fall through to the metadata fallback below.
   }
 
-  return {
-    id: userId,
-    email,
-    role: "super_admin",
-    suspended: false,
-  };
+  // admin_users is unavailable (table missing) or the seed failed:
+  // resolve the role from server-verified app_metadata only.
+  const metaRole = appMetadata?.admin_role;
+  const role: AdminRole =
+    metaRole === "super_admin" || metaRole === "admin" || metaRole === "support"
+      ? metaRole
+      : "admin";
+  return { id: userId, email, role, suspended: false };
+}
+
+// Best-effort admin audit log into the existing audit_logs table.
+// The log_admin_event RPC does not exist on this project, so the old
+// rpc() calls failed silently and no admin action was ever recorded.
+// This never throws and never fails the admin action it logs.
+async function logAdminEvent(
+  client: ReturnType<typeof createClient>,
+  actorId: string,
+  actorRole: string,
+  action: string,
+  target: string,
+  targetType: string,
+  outcome: string,
+  detail: unknown
+): Promise<void> {
+  try {
+    const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(target);
+    await client.from("audit_logs").insert({
+      user_id: actorId,
+      actor_role: actorRole,
+      action,
+      entity_type: targetType,
+      entity_id: isUuid ? target : null,
+      metadata: { target, outcome, detail: detail ?? null },
+    });
+  } catch {
+    // Audit logging must never break the admin action.
+  }
 }
 
 async function handleSetup(req: Request): Promise<Response> {
@@ -782,13 +843,7 @@ async function handleSetup(req: Request): Promise<Response> {
     });
   }
 
-  await admin.rpc("log_admin_event", {
-    p_action: "admin_setup",
-    p_detail: JSON.stringify({ email }) as unknown as never,
-    p_target: created.user?.id ?? "",
-    p_target_type: "user",
-    p_outcome: "success",
-  });
+  await logAdminEvent(admin, created.user?.id ?? "", "super_admin", "admin_setup", created.user?.id ?? "", "user", "success", { email });
 
   return json({ ok: true, userId: created.user?.id });
 }
