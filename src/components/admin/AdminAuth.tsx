@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { supabase, EDGE_URL, clearRecoveryCallback, isRecoveryCallback } from "@/lib/supabase";
+import { supabase, recoverySupabase, EDGE_URL, clearRecoveryCallback, isRecoveryCallback } from "@/lib/supabase";
 import {
   login as sessionLogin,
   getAccessToken,
@@ -121,34 +121,41 @@ export default function AdminAuth({
       setResetState("ready");
     };
 
-    // Explicitly exchange the PKCE code (the SDK no longer does it
-    // automatically). If the URL has no code, this is a no-op error and the
-    // getSession / onAuthStateChange paths below still run.
+    // Recovery links may open in a fresh browser tab, losing a RAM-only
+    // PKCE verifier. Parse the one-time implicit-flow tokens into a separate
+    // RAM-only client, then immediately remove them from the visible URL.
     if (isRecoveryCallback()) {
-      const code = new URLSearchParams(window.location.search).get("code") ?? "";
-      if (code) {
-        supabase.auth.exchangeCodeForSession(code).then(({ data, error }) => {
+      const hash = window.location.hash.startsWith("#")
+        ? window.location.hash.slice(1)
+        : window.location.hash;
+      const params = new URLSearchParams(hash);
+      const accessToken = params.get("access_token");
+      const refreshToken = params.get("refresh_token");
+      if (accessToken && refreshToken && params.get("type") === "recovery") {
+        recoverySupabase.auth.setSession({
+          access_token: accessToken,
+          refresh_token: refreshToken,
+        }).then(({ data, error }) => {
           if (settled) return;
           if (!error && data.session) {
+            window.history.replaceState({}, "", window.location.pathname + window.location.search);
             markReady();
+          } else if (error) {
+            settled = true;
+            setResetState("error");
+            setResetError(bengaliRecoveryError(undefined, error.message));
+            clearRecoveryCallback();
           }
         });
       }
     }
 
-    // Poll getSession() a few times — _initialize() is async and may not have
-    // finished when this effect runs. The SDK fires SIGNED_IN through
-    // onAuthStateChange, but if the session is already established by the
-    // time we subscribe, we'll only get INITIAL_SESSION (which also carries
-    // the session). Both paths are handled below.
-    supabase.auth.getSession().then(({ data }) => {
+    recoverySupabase.auth.getSession().then(({ data }) => {
       if (settled) return;
-      if (data.session) {
-        markReady();
-      }
+      if (data.session) markReady();
     });
 
-    const { data: sub } = supabase.auth.onAuthStateChange((event, sess) => {
+    const { data: sub } = recoverySupabase.auth.onAuthStateChange((event, sess) => {
       if (settled) return;
       if (
         (event === "PASSWORD_RECOVERY" ||
@@ -244,8 +251,9 @@ export default function AdminAuth({
     setLoading(true);
     setError(null);
     setInfo(null);
-    const redirectTo = window.location.origin + "/";
-    const { error: e } = await supabase.auth.resetPasswordForEmail(email, { redirectTo });
+    // Preserve the GitHub Pages subpath (/rayyan-ai-temp/preview/).
+    const redirectTo = new URL(".", window.location.href).toString();
+    const { error: e } = await recoverySupabase.auth.resetPasswordForEmail(email, { redirectTo });
     setLoading(false);
     if (e) {
       setError(e.message);
@@ -266,7 +274,7 @@ export default function AdminAuth({
       return;
     }
     setLoading(true);
-    const { error: e } = await supabase.auth.updateUser({ password: newPassword });
+    const { error: e } = await recoverySupabase.auth.updateUser({ password: newPassword });
     setLoading(false);
     if (e) {
       setError(e.message);
