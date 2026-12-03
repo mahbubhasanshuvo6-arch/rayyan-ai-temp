@@ -38,6 +38,9 @@ REVOKE ALL PRIVILEGES ON TABLE public.system_settings
 REVOKE MAINTAIN ON TABLE public.system_settings
   FROM PUBLIC, anon, authenticated;
 GRANT SELECT ON TABLE public.system_settings TO authenticated;
+-- Grant row-level DML; the super_admin RLS policy is the authorization gate.
+-- TRUNCATE, MAINTAIN, TRIGGER, REFERENCES remain revoked.
+GRANT INSERT, UPDATE, DELETE ON TABLE public.system_settings TO authenticated;
 
 -- Replace the broad PUBLIC/ALL write policy with a server-issued super_admin claim.
 DROP POLICY IF EXISTS settings_admin_write ON public.system_settings;
