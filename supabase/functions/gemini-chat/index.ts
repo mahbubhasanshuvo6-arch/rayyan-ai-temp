@@ -17,7 +17,10 @@
 // usage_quotas (100K tokens/day, $5/month) plus a per-minute rate limit
 // (10 requests/min, counted from usage_logs).
 //
-// Tools, all server-side, all admin-toggleable:
+// Tools, all server-side, all admin-toggleable. All five are also defined
+// natively (OpenAI function format) for Groq calls (v28 fix), so the model
+// can call them natively; native calls are converted back to the ```tool
+// text-block format the tool flow parses.
 //   - web_search     : fetch a public URL and return extracted text (SSRF-guarded).
 //   - save_memory    : persist a user fact to the live `memories` table
 //                      (owner-scoped). Requires user confirmation.
@@ -509,13 +512,17 @@ async function callGemini(
 }
 
 // ---------- Provider call: Groq (OpenAI-compatible chat completions) ----------
-// Native tool definition (v22 fix): gpt-oss models are trained for native
-// function calling. When the system prompt tells them to use web_search but
-// the request defines NO tools, Groq rejects the model's tool call with
-// HTTP 400 "Tool choice is none, but model called a tool". So web_search
-// is defined natively (OpenAI function format) whenever the prompt carries
-// tool instructions, and native tool calls are converted back to the
-// ```tool text-block format the existing tool flow already parses.
+// Native tool definitions (v22 fix, extended v28 to all five tools):
+// gpt-oss models are trained for native function calling. When the system
+// prompt tells them to use a tool but the request defines NO such tool,
+// Groq rejects the model's tool call with HTTP 400 "Tool choice is none,
+// but model called a tool". So ALL FIVE tools are defined natively (OpenAI
+// function format) whenever the prompt carries tool instructions, and
+// native tool calls are converted back to the ```tool text-block format
+// the existing tool flow already parses. (v22 defined only web_search;
+// v28 adds save_memory / save_knowledge / review_code / check_deps —
+// without them, a save intent made the model call an undefined function
+// and Groq returned 400, Gap 2.)
 const GROQ_WEB_SEARCH_TOOL = {
   type: "function",
   function: {
@@ -530,6 +537,101 @@ const GROQ_WEB_SEARCH_TOOL = {
     },
   },
 };
+
+// v28 (Gap 2 fix): the system prompt offers five tools, so all five must
+// be defined natively — otherwise the model calls an undefined function
+// and Groq rejects the request with HTTP 400. Schemas mirror the
+// text-block args the prompt shows, so the existing tool flow parses them
+// unchanged.
+const GROQ_SAVE_MEMORY_TOOL = {
+  type: "function",
+  function: {
+    name: "save_memory",
+    description: "Save a fact about the user to their persistent memory (e.g. their favourite colour or food). Use only when the user explicitly asks you to remember something.",
+    parameters: {
+      type: "object",
+      properties: {
+        content: { type: "string", description: "The fact to remember, e.g. 'My favourite colour is blue'" },
+      },
+      required: ["content"],
+    },
+  },
+};
+
+const GROQ_SAVE_KNOWLEDGE_TOOL = {
+  type: "function",
+  function: {
+    name: "save_knowledge",
+    description: "Save a documentation entry or note the user provides to their knowledge library. Use only when the user explicitly asks you to remember or save a note.",
+    parameters: {
+      type: "object",
+      properties: {
+        title: { type: "string", description: "Short title for the entry" },
+        content: { type: "string", description: "The note text to save" },
+        tags: { type: "array", items: { type: "string" }, description: "Topic tags, e.g. ['owasp', 'xss']" },
+        source: { type: "string", description: "Where the note came from, e.g. 'user-note'" },
+      },
+      required: ["title", "content"],
+    },
+  },
+};
+
+const GROQ_REVIEW_CODE_TOOL = {
+  type: "function",
+  function: {
+    name: "review_code",
+    description: "Request a structured security review of user-provided code. Do not review the code yourself in the same turn — emit this tool call and let the review tool produce the findings report.",
+    parameters: {
+      type: "object",
+      properties: {
+        language: { type: "string", description: "Programming language, e.g. 'python'" },
+        code: { type: "string", description: "The code to review" },
+      },
+      required: ["code"],
+    },
+  },
+};
+
+const GROQ_CHECK_DEPS_TOOL = {
+  type: "function",
+  function: {
+    name: "check_deps",
+    description: "Check a package list against known vulnerability advisories (OSV.dev). Use when the user shares a package.json, requirements.txt, or similar dependency manifest.",
+    parameters: {
+      type: "object",
+      properties: {
+        ecosystem: { type: "string", description: "Package ecosystem, e.g. 'npm'" },
+        packages: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              name: { type: "string", description: "Package name" },
+              version: { type: "string", description: "Installed version" },
+            },
+            required: ["name"],
+          },
+          description: "Packages to check, e.g. [{name: 'lodash', version: '4.17.20'}]",
+        },
+      },
+      required: ["ecosystem", "packages"],
+    },
+  },
+};
+
+// All tools the system prompt offers, in OpenAI function format. Passed
+// whenever the prompt carries tool instructions (see callGroq).
+const GROQ_NATIVE_TOOLS = [
+  GROQ_WEB_SEARCH_TOOL,
+  GROQ_SAVE_MEMORY_TOOL,
+  GROQ_SAVE_KNOWLEDGE_TOOL,
+  GROQ_REVIEW_CODE_TOOL,
+  GROQ_CHECK_DEPS_TOOL,
+];
+
+// Tools that need the user to confirm before the server executes them.
+// Mirrors the requiresConfirmation flags in the system-prompt tool blocks.
+const NATIVE_TOOLS_REQUIRING_CONFIRMATION = new Set(["save_memory", "save_knowledge"]);
 
 async function callGroq(
   model: string,
@@ -579,13 +681,13 @@ async function callGroq(
   if (isReasoningModel) {
     requestBody.reasoning_effort = "low";
   }
-  // Native tool calling (v22 fix): define web_search natively whenever the
-  // prompt carries tool instructions, so the model's tool call is accepted
-  // instead of rejected with 400 "Tool choice is none, but model called
-  // a tool". Prompts without tool instructions (streaming, follow-up) get
-  // no tools, so the model answers in plain text.
+  // Native tool calling (v22 fix, extended v28): define ALL FIVE tools
+  // natively whenever the prompt carries tool instructions, so the model's
+  // tool call is accepted instead of rejected with 400 "Tool choice is
+  // none, but model called a tool". Prompts without tool instructions
+  // (streaming, follow-up) get no tools, so the model answers in plain text.
   if (systemPrompt.includes("Available tools")) {
-    requestBody.tools = [GROQ_WEB_SEARCH_TOOL];
+    requestBody.tools = GROQ_NATIVE_TOOLS;
     requestBody.tool_choice = "auto";
   }
   try {
@@ -611,22 +713,37 @@ async function callGroq(
     // gpt-oss-120b is a reasoning model: it may put output in reasoning_content
     // or return empty content with tool_calls. Prefer content, fall back to
     // reasoning_content, then to an empty string (callers handle empty text).
-    // Native tool call (v22 fix): if the model used the native web_search
-    // tool, convert it to the ```tool text-block format the existing tool
-    // flow parses, so no other code changes are needed. A native tool call
-    // normally comes with empty text content.
+    // Native tool call (v22 fix, extended v28 to all five tools): if the
+    // model used a native tool, convert it to the ```tool text-block
+    // format the existing tool flow parses, so no other code changes are
+    // needed. A native tool call normally comes with empty text content.
+    // requiresConfirmation mirrors the prompt: true only for the two
+    // persisting tools (save_memory / save_knowledge), so the confirmation
+    // gate returns a confirmation request instead of executing immediately.
     let text = msg.content ?? msg.reasoning_content ?? "";
     const nativeToolCalls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
-    const webSearchCall = nativeToolCalls.find((tc: { function?: { name?: string } }) => tc?.function?.name === "web_search");
-    if (webSearchCall) {
-      let q = "";
+    const knownToolNames = new Set(GROQ_NATIVE_TOOLS.map((t) => t.function.name));
+    const nativeCall = nativeToolCalls.find((tc: { function?: { name?: string } }) => tc?.function?.name && knownToolNames.has(tc.function.name));
+    if (nativeCall) {
+      const toolName = nativeCall.function!.name!;
+      let args: Record<string, unknown> = {};
       try {
-        q = (JSON.parse(webSearchCall.function?.arguments ?? "{}") as { query?: string }).query ?? "";
+        args = JSON.parse(nativeCall.function?.arguments ?? "{}") as Record<string, unknown>;
       } catch {
-        q = "";
+        args = {};
       }
-      if (q) {
-        text = "```tool\n" + JSON.stringify({ tool: "web_search", args: { query: q } }) + "\n```";
+      // web_search needs a query (or url) to be actionable; the other
+      // tools are passed through even with partial args — the server-side
+      // execution validates them and returns a clear error if unusable.
+      const isActionable = toolName !== "web_search" ||
+        (typeof args.query === "string" && args.query.trim()) ||
+        (typeof args.url === "string" && args.url.trim());
+      if (isActionable) {
+        text = "```tool\n" + JSON.stringify({
+          tool: toolName,
+          args,
+          requiresConfirmation: NATIVE_TOOLS_REQUIRING_CONFIRMATION.has(toolName),
+        }) + "\n```";
       }
     }
     const usage = data?.usage ?? {};
@@ -1015,6 +1132,9 @@ type ChatStreamContext = {
   primaryProvider: string;
   reqStart: number; // Fast Response System (v22): request start for TTFT/total timing
   origin: string | null; // Phase 1: request Origin for per-request CORS headers
+  supabase: ReturnType<typeof createClient>; // Gap 1 fix (v28): stream logging needs the client
+  userId: string; // Gap 1 fix (v28): stream logging needs the user id
+  ownerLabel: string | null; // Gap 1 fix (v28): stream logging needs the owner label
 };
 
 // Serve a chat request as an SSE stream. Tries providers in the same order
@@ -1024,7 +1144,7 @@ type ChatStreamContext = {
 // client sees either text/event-stream or application/json — never a broken
 // half-stream.
 async function handleChatStream(ctx: ChatStreamContext): Promise<Response> {
-  const { s, effectiveSystem, contents, history, enrichedMessage, groqSystemPrompt, primaryProvider, reqStart, origin } = ctx;
+  const { s, effectiveSystem, contents, history, enrichedMessage, groqSystemPrompt, primaryProvider, reqStart, origin, supabase, userId, ownerLabel } = ctx;
   // Per-request JSON responder: CORS headers reflect this request's Origin
   // (never "*"). Shadows the module-level jsonResponse() inside this function.
   const json = (obj: unknown, status = 200) => jsonResponse(obj, status, origin);
@@ -1202,8 +1322,16 @@ async function handleChatStream(ctx: ChatStreamContext): Promise<Response> {
             fallback: fallbackAttempted,
           },
         });
+        // Gap 1 fix (v28): streaming calls were never logged, so streaming
+        // usage bypassed the quota/rate-limit counters. Log the accumulated
+        // tokens (including any continuation tokens) on success. logUsage
+        // is best-effort and never throws, so it cannot break the stream.
+        void logUsage(supabase, provider, model, "chat", pt, ct, total, "success", null, userId, ownerLabel);
       } catch (e) {
         const err = e as Error & { status?: number };
+        // Gap 1 fix (v28): log partial usage on stream errors too, like the
+        // non-streaming error path does.
+        void logUsage(supabase, provider, model, "chat", pt, ct, total, "error", err.message, userId, ownerLabel);
         send({ error: friendlyError(err.status ?? 503, err.message, fallbackAttempted) });
       } finally {
         try { await gen.return(undefined); } catch { /* ignore */ }
@@ -2681,6 +2809,7 @@ Deno.serve(async (req: Request) => {
         return await handleChatStream({
           s, effectiveSystem, contents, history, enrichedMessage,
           groqSystemPrompt, primaryProvider, reqStart, origin: requestOrigin,
+          supabase, userId, ownerLabel,
         });
       }
 
