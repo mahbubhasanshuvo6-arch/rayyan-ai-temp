@@ -46,6 +46,9 @@ jobs:
       - name: Typecheck
         run: npm run typecheck
 
+      - name: Agent completion regression tests
+        run: node --experimental-strip-types --test supabase/functions/agent-run/completion.test.ts
+
       - name: Build web app
         run: npm run build
         env:
