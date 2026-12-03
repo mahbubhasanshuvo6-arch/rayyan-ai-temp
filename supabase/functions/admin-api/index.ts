@@ -114,11 +114,19 @@ Deno.serve(async (req: Request) => {
         const dayStart = new Date();
         dayStart.setUTCHours(0, 0, 0, 0);
         const todayIso = dayStart.toISOString();
+        // Full AdminStats contract (src/lib/types.ts): 12 fields. Every value
+        // is computed from the live tables; an empty table yields 0 / [] —
+        // never a fabricated number. (White-screen fix 2026-12-03: the
+        // earlier /stats returned only 6 fields, so DashboardTab crashed on
+        // total_cost_usd.toFixed(4) / total_tokens / recent_errors.length.)
         const counts = await Promise.all([
           adminClient.from("chat_threads").select("id", { count: "exact", head: true }),
           adminClient.from("chat_messages").select("id", { count: "exact", head: true }),
           adminClient.from("projects").select("id", { count: "exact", head: true }),
+          adminClient.from("project_files").select("id", { count: "exact", head: true }),
+          adminClient.from("memories").select("id", { count: "exact", head: true }),
           adminClient.from("usage_logs").select("id", { count: "exact", head: true }),
+          adminClient.from("error_logs").select("id", { count: "exact", head: true }),
           adminClient.from("usage_logs").select("id", { count: "exact", head: true }).gte("created_at", todayIso),
           adminClient.from("error_logs").select("id", { count: "exact", head: true }).gte("created_at", todayIso),
         ]);
@@ -126,13 +134,44 @@ Deno.serve(async (req: Request) => {
         if (failed) {
           return json({ error: "Dashboard statistics are unavailable: a required table could not be read." }, 400);
         }
+        const usage = await adminClient
+          .from("usage_logs")
+          .select("prompt_tokens,completion_tokens,estimated_cost_usd");
+        if (usage.error) {
+          return json({ error: "Dashboard statistics are unavailable: usage_logs could not be read." }, 400);
+        }
+        const usageRows = usage.data ?? [];
+        let totalTokens = 0;
+        let totalCostUsd = 0;
+        for (const row of usageRows) {
+          totalTokens += (row.prompt_tokens ?? 0) + (row.completion_tokens ?? 0);
+          totalCostUsd += Number(row.estimated_cost_usd ?? 0) || 0;
+        }
+        const recent = await adminClient
+          .from("error_logs")
+          .select("source,message,created_at")
+          .order("created_at", { ascending: false })
+          .limit(5);
+        if (recent.error) {
+          return json({ error: "Dashboard statistics are unavailable: error_logs could not be read." }, 400);
+        }
         const stats = {
           total_threads: counts[0].count ?? 0,
           total_messages: counts[1].count ?? 0,
           total_projects: counts[2].count ?? 0,
-          total_api_calls: counts[3].count ?? 0,
-          calls_today: counts[4].count ?? 0,
-          errors_today: counts[5].count ?? 0,
+          total_files: counts[3].count ?? 0,
+          total_memory_entries: counts[4].count ?? 0,
+          total_api_calls: counts[5].count ?? 0,
+          error_count: counts[6].count ?? 0,
+          total_tokens: totalTokens,
+          total_cost_usd: totalCostUsd,
+          calls_today: counts[7].count ?? 0,
+          errors_today: counts[8].count ?? 0,
+          recent_errors: (recent.data ?? []).map((e) => ({
+            model: e.source ?? "unknown",
+            error: e.message ?? "",
+            created_at: e.created_at,
+          })),
         };
         return json({ stats, role });
       }

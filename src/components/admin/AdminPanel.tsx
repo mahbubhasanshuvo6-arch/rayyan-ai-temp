@@ -1,4 +1,4 @@
-import { useEffect, useState, useCallback } from "react";
+import { useEffect, useState, useCallback, Component } from "react";
 import { supabase, EDGE_URL } from "@/lib/supabase";
 import { useSettings, accentMap } from "@/lib/useSettings";
 import type { AuthState } from "@/lib/useAuth";
@@ -141,14 +141,30 @@ export default function AdminPanel({ auth }: { auth: AuthState }) {
         </header>
 
         <div className="flex-1 overflow-y-auto p-4 lg:p-6">
-          {tab === "dashboard" && <DashboardTab />}
-          {tab === "users" && <UsersTab currentUserId={auth.session?.user?.id ?? ""} />}
-          {tab === "audit" && <AuditTab />}
-          {tab === "settings" && <SettingsTab />}
-          {tab === "projects" && <ProjectsTab />}
-          {tab === "memory" && <MemoryTab />}
-          {tab === "knowledge" && <KnowledgeTab />}
-          {tab === "usage" && <UsageTab />}
+          {tab === "dashboard" && (
+            <TabErrorBoundary key="dashboard" title="Dashboard"><DashboardTab /></TabErrorBoundary>
+          )}
+          {tab === "users" && (
+            <TabErrorBoundary key="users" title="Users"><UsersTab currentUserId={auth.session?.user?.id ?? ""} /></TabErrorBoundary>
+          )}
+          {tab === "audit" && (
+            <TabErrorBoundary key="audit" title="Audit Logs"><AuditTab /></TabErrorBoundary>
+          )}
+          {tab === "settings" && (
+            <TabErrorBoundary key="settings" title="Settings"><SettingsTab /></TabErrorBoundary>
+          )}
+          {tab === "projects" && (
+            <TabErrorBoundary key="projects" title="Projects"><ProjectsTab /></TabErrorBoundary>
+          )}
+          {tab === "memory" && (
+            <TabErrorBoundary key="memory" title="Memory"><MemoryTab /></TabErrorBoundary>
+          )}
+          {tab === "knowledge" && (
+            <TabErrorBoundary key="knowledge" title="Knowledge"><KnowledgeTab /></TabErrorBoundary>
+          )}
+          {tab === "usage" && (
+            <TabErrorBoundary key="usage" title="API Usage"><UsageTab /></TabErrorBoundary>
+          )}
         </div>
       </div>
     </div>
@@ -190,12 +206,12 @@ function DashboardTab() {
   if (!stats) return <ErrorBox message="No dashboard data received from the server." />;
 
   const cards = [
-    { label: "Conversations", value: stats.total_threads, icon: MessageSquare },
-    { label: "Messages", value: stats.total_messages, icon: Activity },
-    { label: "Projects", value: stats.total_projects, icon: FolderGit2 },
-    { label: "API Calls", value: stats.total_api_calls, icon: Zap },
-    { label: "Calls (24h)", value: stats.calls_today, icon: Activity },
-    { label: "Errors (24h)", value: stats.errors_today, icon: AlertTriangle },
+    { label: "Conversations", value: stats.total_threads ?? 0, icon: MessageSquare },
+    { label: "Messages", value: stats.total_messages ?? 0, icon: Activity },
+    { label: "Projects", value: stats.total_projects ?? 0, icon: FolderGit2 },
+    { label: "API Calls", value: stats.total_api_calls ?? 0, icon: Zap },
+    { label: "Calls (24h)", value: stats.calls_today ?? 0, icon: Activity },
+    { label: "Errors (24h)", value: stats.errors_today ?? 0, icon: AlertTriangle },
   ];
 
   return (
@@ -217,10 +233,10 @@ function DashboardTab() {
             <DollarSign className="w-4 h-4" /> Estimated Cost (total)
           </div>
           <div className="text-3xl font-bold text-emerald-400">
-            ${stats.total_cost_usd.toFixed(4)}
+            ${(stats.total_cost_usd ?? 0).toFixed(4)}
           </div>
           <p className="text-xs text-slate-500 mt-1">
-            {stats.total_tokens.toLocaleString()} tokens used
+            {(stats.total_tokens ?? 0).toLocaleString()} tokens used
           </p>
         </div>
         <div className="bg-slate-900 rounded-xl border border-slate-800 p-4">
@@ -232,7 +248,7 @@ function DashboardTab() {
             <span className="text-lg font-semibold">Operational</span>
           </div>
           <p className="text-xs text-slate-500 mt-1">
-            {stats.error_count} total errors
+            {(stats.error_count ?? 0)} total errors
           </p>
         </div>
       </div>
@@ -241,11 +257,11 @@ function DashboardTab() {
         <h3 className="font-semibold mb-3 flex items-center gap-2">
           <AlertTriangle className="w-4 h-4 text-amber-400" /> Recent Errors
         </h3>
-        {stats.recent_errors.length === 0 ? (
+        {(stats.recent_errors ?? []).length === 0 ? (
           <EmptyState text="No errors recorded." />
         ) : (
           <div className="space-y-2">
-            {stats.recent_errors.map((e, i) => (
+            {(stats.recent_errors ?? []).map((e, i) => (
               <div key={i} className="bg-rose-950/30 border border-rose-900 rounded-lg px-3 py-2 text-sm">
                 <div className="flex justify-between">
                   <span className="font-mono text-xs text-slate-400">{e.model}</span>
@@ -1220,7 +1236,7 @@ function UsageTab() {
                   <td className="py-2 px-2">{l.feature}</td>
                   <td className="py-2 px-2 font-mono text-xs">{l.model}</td>
                   <td className="py-2 px-2 text-right">{l.total_tokens}</td>
-                  <td className="py-2 px-2 text-right text-emerald-400">${l.estimated_cost_usd.toFixed(5)}</td>
+                  <td className="py-2 px-2 text-right text-emerald-400">${(l.estimated_cost_usd ?? 0).toFixed(5)}</td>
                   <td className="py-2 px-2">
                     {l.status === "success" ? (
                       <CheckCircle2 className="w-4 h-4 text-emerald-400" />
@@ -1258,6 +1274,42 @@ function ErrorBox({ message }: { message: string }) {
       {message}
     </div>
   );
+}
+
+// Error Boundary: if one Admin tab crashes during render, show a fallback
+// box for that tab instead of unmounting the whole app (white screen).
+// Each tab is wrapped with its own boundary and a distinct `key`, so
+// switching tabs remounts (and resets) the boundary.
+class TabErrorBoundary extends Component<
+  { children: React.ReactNode; title: string },
+  { hasError: boolean; message: string }
+> {
+  constructor(props: { children: React.ReactNode; title: string }) {
+    super(props);
+    this.state = { hasError: false, message: "" };
+  }
+
+  static getDerivedStateFromError(error: unknown) {
+    return {
+      hasError: true,
+      message: error instanceof Error ? error.message : String(error),
+    };
+  }
+
+  componentDidCatch(error: unknown) {
+    console.error(`[AdminPanel] ${this.props.title} section crashed:`, error);
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <ErrorBox
+          message={`The ${this.props.title} section could not be displayed (${this.state.message}). Please try another section or reload the page.`}
+        />
+      );
+    }
+    return this.props.children;
+  }
 }
 
 function EmptyState({ text }: { text: string }) {
