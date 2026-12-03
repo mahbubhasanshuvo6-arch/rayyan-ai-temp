@@ -798,31 +798,9 @@ async function resolveAdminUser(
   }
 
   if (!error && !data) {
-    // Table exists but the user is not in it: seed as super_admin
-    // (the original admin from the setup flow).
-    const { error: ie } = await client
-      .from("admin_users")
-      .insert({ user_id: userId, role: "super_admin" });
-
-    if (!ie) {
-      return { id: userId, email, role: "super_admin", suspended: false };
-    }
-
-    // Insert may have failed due to a race; try to read again.
-    const { data: retry } = await client
-      .from("admin_users")
-      .select("role, suspended")
-      .eq("user_id", userId)
-      .maybeSingle();
-    if (retry) {
-      return {
-        id: userId,
-        email,
-        role: retry.role as AdminRole,
-        suspended: retry.suspended as boolean,
-      };
-    }
-    // Fall through to the metadata fallback below.
+    // The table exists but this admin has no explicit role row.
+    // Never auto-promote a missing row to super_admin: use only the
+    // server-verified app_metadata fallback below (least privilege).
   }
 
   // admin_users is unavailable (table missing) or the seed failed:
