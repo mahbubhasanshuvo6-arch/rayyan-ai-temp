@@ -16,7 +16,7 @@ const anonKey = import.meta.env.VITE_SUPABASE_ANON_KEY as string;
 // the SDK's storage interface with a plain in-memory Map, so anything the SDK
 // tries to store stays in RAM and is gone when the app closes.
 // ---------------------------------------------------------------------------
-const memoryStorage: SupportedStorage = (() => {
+const createMemoryStorage = (): SupportedStorage => {
   const store = new Map<string, string>();
   return {
     getItem: async (key: string): Promise<string | null> =>
@@ -28,7 +28,9 @@ const memoryStorage: SupportedStorage = (() => {
       store.delete(key);
     },
   };
-})();
+};
+
+const memoryStorage = createMemoryStorage();
 
 // The native fetch, captured once so the custom fetch below never recurses
 // into itself (the Supabase client calls the custom fetch; the custom fetch
@@ -81,6 +83,18 @@ export const supabase = createClient(url, anonKey, {
   },
   global: {
     fetch: sessionFetch,
+  },
+});
+
+// Recovery uses a separate RAM-only implicit-flow client. Gmail may open
+// the email link in a fresh browser tab where a RAM-only PKCE verifier is gone.
+export const recoverySupabase = createClient(url, anonKey, {
+  auth: {
+    persistSession: false,
+    autoRefreshToken: false,
+    detectSessionInUrl: false,
+    flowType: "implicit",
+    storage: createMemoryStorage(),
   },
 });
 
