@@ -191,10 +191,13 @@ Deno.serve(async (req: Request) => {
       return json({ error: "Forbidden" }, 403);
     }
 
-    // ---- SETTINGS UPDATE (admin, super_admin) ----
+    // ---- SETTINGS UPDATE (super_admin only) ----
+    // Security hardening: only a super_admin may change app settings
+    // (provider, model, system_prompt, fallback, tool toggles). A regular
+    // admin can read settings (GET) but must not change them.
     if (path === "/settings" && req.method === "PUT") {
-      if (role !== "admin" && role !== "super_admin") {
-        return json({ error: "Forbidden: insufficient role" }, 403);
+      if (role !== "super_admin") {
+        return json({ error: "Forbidden: only super admins can update settings" }, 403);
       }
       const body = await req.json();
       const allowed = [
@@ -222,10 +225,12 @@ Deno.serve(async (req: Request) => {
       return json({ settings: data });
     }
 
-    // ---- GEMINI KEY TEST (admin, super_admin) ----
+    // ---- GEMINI KEY TEST (super_admin only) ----
+    // Security hardening: only a super_admin may test the provider keys
+    // (the endpoint calls the provider with the server-side secret).
     if (path === "/test-key" && req.method === "POST") {
-      if (role !== "admin" && role !== "super_admin") {
-        return json({ error: "Forbidden" }, 403);
+      if (role !== "super_admin") {
+        return json({ error: "Forbidden: only super admins can test keys" }, 403);
       }
       const key = Deno.env.get("GEMINI_API_KEY") ?? "";
       if (!key) return json({ ok: false, error: "No GEMINI_API_KEY secret is set." });
@@ -243,10 +248,11 @@ Deno.serve(async (req: Request) => {
       return json({ ok: true, models });
     }
 
-    // ---- GROQ KEY TEST (admin, super_admin) ----
+    // ---- GROQ KEY TEST (super_admin only) ----
+    // Security hardening: only a super_admin may test the provider keys.
     if (path === "/test-groq-key" && req.method === "POST") {
-      if (role !== "admin" && role !== "super_admin") {
-        return json({ error: "Forbidden" }, 403);
+      if (role !== "super_admin") {
+        return json({ error: "Forbidden: only super admins can test keys" }, 403);
       }
       const key = Deno.env.get("GROQ_API_KEY") ?? "";
       if (!key) return json({ ok: false, error: "No GROQ_API_KEY secret is set." });
@@ -652,7 +658,22 @@ Deno.serve(async (req: Request) => {
         app_metadata: nextMeta,
       });
       if (ue) return json({ error: "Failed to revoke admin role." }, 400);
-      await adminClient.from("profiles").update({ role: "user" }).eq("id", targetUserId);
+      // The profiles update is checked (unlike before): if it fails, the
+      // Auth metadata change is ROLLED BACK so the user is not left in a
+      // half-revoked state (app_metadata says not-admin, profiles still
+      // 'admin', is_admin() still true). A partial revoke must never look
+      // successful.
+      const { error: pe } = await adminClient.from("profiles").update({ role: "user" }).eq("id", targetUserId);
+      if (pe) {
+        const { error: rbErr } = await adminClient.auth.admin.updateUserById(targetUserId, {
+          app_metadata: (target.user.app_metadata ?? {}) as Record<string, unknown>,
+        });
+        await logAdminEvent(adminClient, authUser.id, role, "revoke_admin_role", targetUserId, "user", "error", { error: pe.message, rollback_failed: !!rbErr });
+        if (rbErr) {
+          return json({ error: "Admin role revoked in Auth, but the profile role could not be set AND the Auth rollback failed. The user may be in an inconsistent state (app_metadata not-admin, profiles still admin). Please set profiles.role='user' from the Supabase Dashboard." }, 500);
+        }
+        return json({ error: "Admin role revoked in Auth, but the profile role could not be set. The Auth change has been rolled back. Please try again." }, 500);
+      }
       await adminClient.from("admin_users").delete().eq("user_id", targetUserId);
       await logAdminEvent(adminClient, authUser.id, role, "revoke_admin_role", targetUserId, "user", "success", {});
       return json({ ok: true });
