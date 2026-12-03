@@ -7,6 +7,13 @@ on:
       - build-test/preview-01
     paths:
       - ".github/workflows/build-test-preview.yml"
+      - "src/**"
+      - "supabase/functions/**"
+      - "supabase/migrations/**"
+      - "package.json"
+      - "package-lock.json"
+      - "tsconfig*.json"
+      - "vite.config.*"
 
 permissions:
   contents: read
