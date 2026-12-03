@@ -599,8 +599,11 @@ Deno.serve(async (req: Request) => {
       // grant is performed directly (server-side, service-role client):
       // 1) merge the admin flags into the target's app_metadata
       //    (merge, never replace, so provider info is kept),
-      // 2) set the profile role (DB-level admin for RLS is_admin()),
-      // 3) best-effort record in admin_users if that table exists.
+      // 2) set the profile role (DB-level admin for RLS is_admin()).
+      // There is no admin_users table on this project, so no record is
+      // written there (the code falls back to app_metadata). The profiles
+      // update is checked: if it fails, the grant reports an error instead
+      // of {ok:true} — a partial grant must never look successful.
       const { data: target, error: te } = await adminClient.auth.admin.getUserById(targetUserId);
       if (te || !target?.user) return json({ error: "User not found." }, 400);
       const nextMeta: Record<string, unknown> = {
@@ -612,8 +615,15 @@ Deno.serve(async (req: Request) => {
         app_metadata: nextMeta,
       });
       if (ue) return json({ error: "Failed to grant admin role." }, 400);
-      await adminClient.from("profiles").update({ role: "admin" }).eq("id", targetUserId);
-      await adminClient.from("admin_users").upsert({ user_id: targetUserId, role: targetRole, suspended: false });
+      const { error: pe } = await adminClient.from("profiles").update({ role: "admin" }).eq("id", targetUserId);
+      if (pe) {
+        // The Auth metadata was already set above, but the DB-level role
+        // was not — report the partial failure honestly instead of {ok:true}.
+        // (The guard_profile_privileges() trigger can reject this update;
+        // the fix is the Dashboard one-line UPDATE, not a silent success.)
+        await logAdminEvent(adminClient, authUser.id, role, "grant_admin_role", targetUserId, "user", "error", { role: targetRole, error: pe.message });
+        return json({ error: "Admin role granted in Auth, but the profile role could not be set. Please set profiles.role='admin' from the Supabase Dashboard." }, 500);
+      }
       await logAdminEvent(adminClient, authUser.id, role, "grant_admin_role", targetUserId, "user", "success", { role: targetRole });
       return json({ ok: true });
     }
