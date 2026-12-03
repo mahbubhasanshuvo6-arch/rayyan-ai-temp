@@ -3,8 +3,10 @@ name: Build Android APK
 on:
   workflow_dispatch:
   push:
-    branches: [main]
+    branches: [main, build-test/preview-01]
     paths:
+      - ".github/workflows/build-apk.yml"
+      - "vite.config.*"
       - "src/**"
       - "public/**"
       - "supabase/functions/**"
