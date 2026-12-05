@@ -17,6 +17,9 @@ jobs:
         run: grep -q '^name = "rayyan-ai-worker-preview"$' wrangler.preview.toml
       - run: npm ci
       - run: npm run build
+        env:
+          VITE_SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL }}
+          VITE_SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY }}
       - name: Verify dist
         run: |
           test -f dist/index.html
