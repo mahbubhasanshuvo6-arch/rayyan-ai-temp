@@ -1,0 +1,15 @@
+# wrangler.preview.toml — Rayyan AI Preview Worker (separate, for testing)
+# Scope: Preview only (branch build-test/preview-01, project yykeusyzjmdguimyztkj).
+# This deploys to the SEPARATE Preview Worker "rayyan-ai-worker-preview".
+# The Production Worker "throbbing-pine-e9dfrayyan-ai-worker" is NOT touched.
+# DO NOT deploy without MD's separate approval.
+name = "rayyan-ai-worker-preview"
+main = "workers/index.ts"
+compatibility_date = "2026-12-04"
+workers_dev = true
+
+[assets]
+directory = "./dist"
+binding = "ASSETS"
+not_found_handling = "single-page-application"
+run_worker_first = ["/functions/v1/*"]
