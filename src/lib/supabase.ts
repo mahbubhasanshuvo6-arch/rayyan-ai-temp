@@ -1,6 +1,6 @@
 import { createClient } from "@supabase/supabase-js";
 import type { SupportedStorage } from "@supabase/supabase-js";
-import { getAccessToken } from "./session";
+import { getAccessToken, WORKER_URL } from "./session";
 
 const url = import.meta.env.VITE_SUPABASE_URL as string;
 const anonKey = import.meta.env.VITE_SUPABASE_ANON_KEY as string;
@@ -98,7 +98,7 @@ export const recoverySupabase = createClient(url, anonKey, {
   },
 });
 
-export const EDGE_URL = `${url}/functions/v1`;
+export const EDGE_URL = `${WORKER_URL}/functions/v1`;
 
 // Capture whether the page loaded with a recovery/OAuth callback in the URL.
 // This MUST be evaluated synchronously at module load time, BEFORE the
