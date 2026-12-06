@@ -2,14 +2,10 @@
 // session-manager — Backend-managed Secure Session (Rayyan AI)
 // Project: yykeusyzjmdguimyztkj (Preview / Staging ONLY)
 // Branch: build-test/preview-01
-// Status: v5 PATCH (Android Cookie Compatibility) — for MD review only.
-//   NOT deployed. No SQL executed. No secret changed.
-//   Changes vs v4 (deployed): (1) "https://localhost" added to
-//   ALLOWED_ORIGINS (Android Capacitor's actual origin); (2) session cookie
-//   SameSite=Lax -> SameSite=None; Secure (the cookie is third-party
-//   relative to the app origin, so Lax is never sent on the cross-site
-//   fetch); (3) CORS never emits a wildcard or "null" origin, and unknown
-//   or missing Origin is rejected with 403.
+// Status: v7 — Worker origin added to ALLOWED_ORIGINS (Same-site Backend).
+//   Base: v5 TypeScript + Partitioned (v6 semantics, verified by diff).
+//   Change vs v6 (deployed): (1) Worker origin added to ALLOWED_ORIGINS.
+//   Cookie unchanged: SameSite=None; Secure; Partitioned (v6 as-is).
 // ============================================================================
 // What this function does:
 //   The Supabase refresh token lives SERVER-SIDE (encrypted in user_sessions).
@@ -31,13 +27,14 @@
 //     (crypto.getRandomValues, Web Crypto CSPRNG). Only the SHA-256 hash is
 //     stored; the session ID itself is never stored or logged.
 //   * Cookie: __Host-rayyan_session; HttpOnly; Secure; SameSite=None;
-//     Path=/; Max-Age=2592000 (30d). The __Host- prefix forces the browser
+//     Path=/; Partitioned; Max-Age=2592000 (30d). The __Host- prefix forces the browser
 //     to reject the cookie unless it is Secure, Path=/, and has no Domain
 //     attribute. SameSite=None is REQUIRED (not Lax): the cookie is
 //     third-party relative to the app origin (https://localhost on Android,
 //     capacitor://localhost on iOS), and a Lax cookie is never sent on a
 //     cross-site fetch — so the Refresh POST would arrive without the
-//     cookie and fail. SameSite=None requires Secure, which is set.
+//     cookie and fail. SameSite=None requires Secure, which is set. Partitioned binds this cookie
+//     to the top-level site partition (CHIPS), preventing cross-site sharing.
 //   * CSRF: SameSite=None; Secure + Origin validation + JSON-only POST +
 //     required custom header X-Rayyan-Session. CORS allows only the app
 //     origins and never emits a wildcard or "null" origin; unknown or
@@ -89,6 +86,8 @@ const ALLOWED_ORIGINS = new Set([
   "http://localhost:5173",
   "http://localhost:3000",
   "http://localhost",
+  // v7: Cloudflare Worker origin (Same-site Backend Gateway).
+  "https://rayyan-ai-worker-preview.mahbubhasanshuvo6.workers.dev",
 ]);
 
 // Rotation: how many times to retry a refresh after a concurrent rotation.
@@ -204,13 +203,13 @@ function generateSessionId(): string {
 function setSessionCookie(sessionId: string): string {
   return (
     `${COOKIE_NAME}=${sessionId}; ` +
-    `HttpOnly; Secure; SameSite=None; Path=/; Max-Age=${COOKIE_MAX_AGE_SECONDS}`
+    `HttpOnly; Secure; SameSite=None; Path=/; Partitioned; Max-Age=${COOKIE_MAX_AGE_SECONDS}`
   );
 }
 
 /** Build the Set-Cookie header that clears the session cookie (logout / invalid). */
 function clearSessionCookie(): string {
-  return `${COOKIE_NAME}=; HttpOnly; Secure; SameSite=None; Path=/; Max-Age=0`;
+  return `${COOKIE_NAME}=; HttpOnly; Secure; SameSite=None; Path=/; Partitioned; Max-Age=0`;
 }
 
 /** Read the session ID from the request's Cookie header. */
