@@ -12,8 +12,12 @@
 // queries run as the logged-in user. No token is ever written to a log.
 // ---------------------------------------------------------------------------
 
-const SUPABASE_URL = import.meta.env.VITE_SUPABASE_URL as string;
-const SESSION_MANAGER_URL = `${SUPABASE_URL}/functions/v1/session-manager`;
+// Same-site Backend Gateway (Cloudflare Worker) — Preview ONLY.
+// All Edge Function calls go through the Worker so the session cookie is
+// first-party. No direct supabase.co fallback (fail-closed, Plan F5).
+export const WORKER_URL =
+  "https://rayyan-ai-worker-preview.mahbubhasanshuvo6.workers.dev";
+const SESSION_MANAGER_URL = `${WORKER_URL}/functions/v1/session-manager`;
 
 export type SessionUser = {
   id: string;
