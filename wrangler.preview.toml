@@ -6,6 +6,7 @@
 name = "rayyan-ai-worker-preview"
 main = "workers/index.ts"
 compatibility_date = "2026-12-04"
+compatibility_flags = ["fetch_redirect_error"]
 workers_dev = true
 
 [assets]
