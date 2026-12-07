@@ -251,13 +251,18 @@ export default {
     }
     let upstreamRes: Response;
     try {
+      // Buffer the request body first — do NOT forward request.body as a
+      // stream. A streamed body can hang the upstream fetch (POST login
+      // hung with no response). The allowlisted endpoints only send small
+      // JSON bodies, so buffering is safe. Response body stays streamed.
+      const upstreamBody =
+        request.method === "GET" || request.method === "HEAD"
+          ? undefined
+          : await request.arrayBuffer();
       upstreamRes = await fetch(upstreamUrl, {
         method: request.method,
         headers: upstreamHeaders,
-        body:
-          request.method === "GET" || request.method === "HEAD"
-            ? undefined
-            : request.body,
+        body: upstreamBody,
         redirect: "error",
       });
     } catch (err) {
