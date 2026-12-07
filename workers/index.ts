@@ -4,7 +4,9 @@
 // Branch: build-test/preview-01
 // Scope: serves the Preview frontend (Workers Static Assets) and proxies
 //   /functions/v1/* to the fixed Supabase upstream, so the session cookie
-//   is first-party. No open proxy, no secret, no logging.
+//   is first-party. No open proxy. The only secret is WORKER_SHARED_SECRET,
+//   injected into the upstream request for /functions/v1/process-document
+//   only (never in source code, never logged).
 //   Deploy only with MD's separate approval.
 // ============================================================================
 // Rules (Same-site Plan §6.6/§6.7/§6.10/§6.11 + MD's implementation order):
@@ -27,10 +29,27 @@
 //   * Upstream 429 is forwarded as-is (status + Retry-After).
 //   * No secret, cookie, token, Authorization header, request body or
 //     response body is ever logged.
+//   * Worker-only authentication for process-document: the Worker injects
+//     X-Rayyan-Worker-Auth from the WORKER_SHARED_SECRET environment
+//     secret, for that route only. A client-supplied X-Rayyan-Worker-Auth
+//     header is never forwarded (it is not in FORWARD_REQUEST_HEADERS).
+//     If the secret is not configured, process-document requests fail
+//     closed with 500 instead of being proxied.
 // ============================================================================
 
 // --- Fixed upstream (deploy-time constant; never from user input) ------------
 const UPSTREAM = "https://yykeusyzjmdguimyztkj.supabase.co";
+
+// --- Worker environment --------------------------------------------------------
+// WORKER_SHARED_SECRET is set as a Cloudflare Worker secret (never in source
+// code). It is injected into the upstream request ONLY for
+// /functions/v1/process-document, so the Supabase function can verify the
+// call came through this Worker. (WORKER_SHARED_SECRET_PREVIOUS is only set
+// on the Supabase function side during secret rotation; the Worker never
+// reads it.)
+interface Env {
+  WORKER_SHARED_SECRET: string;
+}
 
 // --- Endpoint allowlist ------------------------------------------------------
 // Exact-path endpoints (no sub-paths). Methods derived from the Edge Function
@@ -42,10 +61,14 @@ const UPSTREAM = "https://yykeusyzjmdguimyztkj.supabase.co";
 //     The frontend only uses POST; GET is allowed because the function allows it.
 //   agent-run: POST only — the handler returns 405 for any other method
 //     (supabase/functions/agent-run/index.ts).
+//   process-document: POST only — the handler returns 405 for any other
+//     method (supabase/functions/process-document/index.ts). Requires the
+//     Worker secret (X-Rayyan-Worker-Auth) and a valid user JWT.
 const EXACT_ENDPOINTS: Record<string, ReadonlySet<string>> = {
   "/functions/v1/session-manager": new Set(["POST"]),
   "/functions/v1/gemini-chat": new Set(["GET", "POST"]),
   "/functions/v1/agent-run": new Set(["POST"]),
+  "/functions/v1/process-document": new Set(["POST"]),
 };
 // admin-api routes on URL sub-paths (/stats, /settings, /users/grant,
 // /projects/:id, /memory, /knowledge, /usage, /events, /documents, ... —
@@ -75,6 +98,7 @@ const ALLOWED_REQUEST_HEADERS: ReadonlySet<string> = new Set([
   "content-type",
   "authorization",
   "x-rayyan-session",
+  "apikey",
 ]);
 
 // Request headers forwarded upstream. Origin is forwarded because
@@ -82,12 +106,15 @@ const ALLOWED_REQUEST_HEADERS: ReadonlySet<string> = new Set([
 // (their validateRequestShape / handler returns 403 without it); the Worker
 // has already validated the Origin above, so forwarding it is safe.
 // (Plan §6.6 request allowlist + §6.10 D.)
+// "apikey" is forwarded so the Supabase gateway accepts the publishable key
+// (the frontend sends it with every process-document call).
 const FORWARD_REQUEST_HEADERS = [
   "origin",
   "cookie",
   "content-type",
   "authorization",
   "x-rayyan-session",
+  "apikey",
 ] as const;
 
 // Response headers forwarded to the browser (besides Set-Cookie, below).
@@ -185,7 +212,9 @@ function handlePreflight(
       "Access-Control-Allow-Origin": origin,
       "Access-Control-Allow-Credentials": "true",
       "Access-Control-Allow-Methods": allowedMethods,
-      "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Rayyan-Session",
+      // Derived from ALLOWED_REQUEST_HEADERS so the two can never drift
+      // (a hardcoded list here once omitted "apikey" while the set allowed it).
+      "Access-Control-Allow-Headers": [...ALLOWED_REQUEST_HEADERS].join(", "),
       "Access-Control-Max-Age": "86400",
       Vary: "Origin",
     },
@@ -195,7 +224,7 @@ function handlePreflight(
 // --- Entry point -------------------------------------------------------------
 
 export default {
-  async fetch(request: Request): Promise<Response> {
+  async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
     const pathname = url.pathname;
     const selfOrigin = url.origin;
@@ -248,6 +277,17 @@ export default {
     for (const name of FORWARD_REQUEST_HEADERS) {
       const value = request.headers.get(name);
       if (value !== null) upstreamHeaders.set(name, value);
+    }
+    // Worker-only authentication for process-document: inject the shared
+    // secret from the Worker environment. The client never supplies this
+    // header (it is not in FORWARD_REQUEST_HEADERS, so a client-supplied
+    // value is dropped by the loop above); only the Worker can set it.
+    // Other routes do not receive it. Fail closed if the secret is missing.
+    if (pathname === "/functions/v1/process-document") {
+      if (!env.WORKER_SHARED_SECRET) {
+        return jsonError(500, "Service misconfigured", origin, selfOrigin);
+      }
+      upstreamHeaders.set("X-Rayyan-Worker-Auth", env.WORKER_SHARED_SECRET);
     }
     let upstreamRes: Response;
     try {
