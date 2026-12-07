@@ -1,14 +1,14 @@
 import { useState, useCallback, useEffect, useRef } from "react";
 import { supabase, EDGE_URL } from "@/lib/supabase";
 import { navigate } from "@/lib/router";
-import { getAnonLabel } from "@/lib/anonLabel";
+import { computeFileSha256 } from "@/lib/attachments";
 import type { UserDocument } from "@/lib/types";
 import {
   FileText, Upload, Trash2, ArrowLeft, Loader2, AlertCircle,
   CheckCircle2, FileUp, X, Info,
 } from "lucide-react";
 
-const MAX_FILE_SIZE = 10 * 1024 * 1024; // 10 MB
+const MAX_FILE_SIZE = 5 * 1024 * 1024; // 5 MB (aligned with the function + bucket)
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -25,7 +25,6 @@ export default function DocumentsPage() {
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
   const [dragOver, setDragOver] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const ownerLabel = getAnonLabel();
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -40,7 +39,7 @@ export default function DocumentsPage() {
       }
       const { data, error: qe } = await supabase
         .from("documents")
-        .select("id, user_id, file_name, file_type, storage_path, size_bytes, status, summary, extracted_text, created_at, updated_at")
+        .select("id, user_id, file_name, file_type, storage_path, size_bytes, status, summary, extracted_text, title, chunk_count, error_message, created_at, updated_at")
         .eq("user_id", userId)
         .order("created_at", { ascending: false });
       if (qe) {
@@ -52,7 +51,7 @@ export default function DocumentsPage() {
       setError(e instanceof Error ? e.message : "Failed to load documents");
     }
     setLoading(false);
-  }, [ownerLabel]);
+  }, []);
 
   useEffect(() => { load(); }, [load]);
 
@@ -65,7 +64,7 @@ export default function DocumentsPage() {
       return;
     }
     if (file.size > MAX_FILE_SIZE) {
-      setError("File too large. Maximum size is 10 MB.");
+      setError("File too large. Maximum size is 5 MB.");
       return;
     }
     if (file.size === 0) {
@@ -78,7 +77,19 @@ export default function DocumentsPage() {
 
     try {
       const { data: sessionData } = await supabase.auth.getSession();
-      const token = sessionData.session?.access_token ?? import.meta.env.VITE_SUPABASE_ANON_KEY;
+      if (!sessionData.session) {
+        setError("Please log in to upload documents.");
+        setUploading(false);
+        setUploadProgress(null);
+        return;
+      }
+      const token = sessionData.session.access_token;
+
+      // Idempotency: one UUID per upload attempt (retries reuse it) and the
+      // file's SHA-256 hash, so a retried or duplicate upload returns the
+      // existing document instead of creating a second one.
+      const clientUploadId = crypto.randomUUID();
+      const fileHash = await computeFileSha256(file);
 
       const arrayBuffer = await file.arrayBuffer();
       const bytes = new Uint8Array(arrayBuffer);
@@ -96,6 +107,7 @@ export default function DocumentsPage() {
         headers: {
           "Content-Type": "application/json",
           Authorization: `Bearer ${token}`,
+          apikey: import.meta.env.VITE_SUPABASE_ANON_KEY,
         },
         body: JSON.stringify({
           action: "upload",
@@ -103,7 +115,8 @@ export default function DocumentsPage() {
           fileName: file.name,
           fileType: file.type,
           title: file.name.replace(/\.[^.]+$/, ""),
-          ownerLabel: sessionData.session ? undefined : ownerLabel,
+          clientUploadId,
+          fileHash,
         }),
       });
 
@@ -125,18 +138,22 @@ export default function DocumentsPage() {
     setError(null);
     try {
       const { data: sessionData } = await supabase.auth.getSession();
-      const token = sessionData.session?.access_token ?? import.meta.env.VITE_SUPABASE_ANON_KEY;
+      if (!sessionData.session) {
+        setError("Please log in to delete documents.");
+        return;
+      }
+      const token = sessionData.session.access_token;
 
       const res = await fetch(`${EDGE_URL}/process-document`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
           Authorization: `Bearer ${token}`,
+          apikey: import.meta.env.VITE_SUPABASE_ANON_KEY,
         },
         body: JSON.stringify({
           action: "delete",
           documentId: id,
-          ownerLabel: sessionData.session ? undefined : ownerLabel,
         }),
       });
 
@@ -221,7 +238,7 @@ export default function DocumentsPage() {
                   Upload PDF or TXT file
                 </p>
                 <p className="text-xs text-slate-500 mt-1">
-                  Drag and drop or click to browse. Max 10 MB.
+                  Drag and drop or click to browse. Max 5 MB.
                 </p>
               </div>
             </button>
@@ -287,6 +304,7 @@ export default function DocumentsPage() {
                     <div className="font-medium text-sm truncate">{doc.file_name}</div>
                     <div className="text-xs text-slate-500 mt-0.5">
                       {doc.file_type} · {formatBytes(doc.size_bytes)}
+                      {typeof doc.chunk_count === "number" && doc.chunk_count > 0 ? ` · ${doc.chunk_count} chunks` : ""}
                     </div>
                     <div className="flex items-center gap-3 mt-2">
                       {doc.status === "ready" && (
@@ -294,7 +312,7 @@ export default function DocumentsPage() {
                           <CheckCircle2 className="w-3 h-3" /> Ready
                         </span>
                       )}
-                      {(doc.status === "pending" || doc.status === "uploaded") && (
+                      {(doc.status === "processing" || doc.status === "uploaded") && (
                         <span className="inline-flex items-center gap-1 text-xs text-amber-400">
                           <Loader2 className="w-3 h-3 animate-spin" /> Processing...
                         </span>
@@ -308,6 +326,11 @@ export default function DocumentsPage() {
                         {new Date(doc.created_at).toLocaleDateString()}
                       </span>
                     </div>
+                    {doc.status === "failed" && doc.error_message && (
+                      <p className="text-xs text-rose-300/80 mt-2">
+                        {doc.error_message}
+                      </p>
+                    )}
                     {doc.summary && (
                       <p className="text-xs text-slate-400 mt-2">
                         {doc.summary}
