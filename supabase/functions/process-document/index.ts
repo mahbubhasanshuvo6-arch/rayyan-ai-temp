@@ -598,6 +598,7 @@ Deno.serve(async (req: Request) => {
         p_size_bytes: fileBytes.length,
         p_storage_path: storagePath,
         p_file_sha256: fileHash,
+        p_client_upload_id: clientUploadId,
         p_extracted_text: cleanedSlice,
         p_chunks: entries,
       },
