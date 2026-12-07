@@ -156,7 +156,7 @@ export interface Project {
 export interface GeneratedFile {
   id: string;
   project_id: string;
-  user_id: string;
+  user_id: string | null;
   path: string;
   language: string;
   content: string;
