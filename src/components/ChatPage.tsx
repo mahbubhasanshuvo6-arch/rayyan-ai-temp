@@ -135,7 +135,7 @@ export default function ChatPage() {
     }
     const { data } = await supabase
       .from("chat_threads")
-      .select("id, title, updated_at, created_at")
+      .select("id, user_id, title, updated_at, created_at")
       .eq("is_archived", false)
       .order("updated_at", { ascending: false });
     if (data) setThreads(data as ChatThread[]);
