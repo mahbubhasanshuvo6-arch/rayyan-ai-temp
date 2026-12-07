@@ -88,6 +88,7 @@ import {
   computeSha256Hex,
   decodeText,
   detectDuplicateConstraint,
+  isDocumentNotFoundMessage,
   isPdfMagic,
   isTextFile,
   isUniqueViolation,
@@ -314,6 +315,13 @@ Deno.serve(async (req: Request) => {
         },
       );
       if (finErr) {
+        const msg = finErr.message ?? "";
+        if (isDocumentNotFoundMessage(msg)) {
+          // A concurrent delete already finalized (the row is gone). The
+          // document IS deleted, which is the desired end state, so this
+          // is 404, not 500. (F1 fix; mirrors the claim handler above.)
+          return json({ error: "Document not found." }, 404, origin);
+        }
         // The file is gone but the row remains (claimed). A cleanup job can
         // finalize it (see the RPC migration runbook, section C).
         console.error("Delete finalize error:", finErr.message);
