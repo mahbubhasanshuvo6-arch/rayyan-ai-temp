@@ -22,6 +22,7 @@ import {
   computeSha256Hex,
   decodeText,
   detectDuplicateConstraint,
+  isDocumentNotFoundMessage,
   isPdfMagic,
   isTextFile,
   isUniqueViolation,
@@ -223,4 +224,32 @@ test("detectDuplicateConstraint reads the violated index name", () => {
     null,
   );
   assert.equal(detectDuplicateConstraint("some other error"), null);
+});
+
+// --- Delete finalize error classification (F1 regression) ------------------------
+// A concurrent delete can finalize first, so the second delete's finalize
+// raises 'document_not_found_or_forbidden' (the row is already gone). The
+// Edge Function maps that to HTTP 404, not 500 — the document IS deleted,
+// which is the desired end state. Any other finalize error stays 500.
+// These tests cover the classifier the finalize handler uses; the live
+// concurrent-delete race itself is covered by Test 2 in
+// hidden_files/documents-live-concurrency-tests.md (needs live deploy).
+
+test("isDocumentNotFoundMessage detects the finalize not_found error (F1)", () => {
+  // The exact message the finalize RPC raises when the row is already gone.
+  assert.equal(isDocumentNotFoundMessage("document_not_found_or_forbidden"), true);
+  // A wrapped/prefixed message (e.g. from PostgREST) still matches.
+  assert.equal(
+    isDocumentNotFoundMessage('P0001: document_not_found_or_forbidden'),
+    true,
+  );
+});
+
+test("isDocumentNotFoundMessage rejects other finalize errors (stay 500)", () => {
+  assert.equal(isDocumentNotFoundMessage("document_not_claimed_for_delete"), false);
+  assert.equal(isDocumentNotFoundMessage("document_changed_since_claim"), false);
+  assert.equal(isDocumentNotFoundMessage("some other database error"), false);
+  assert.equal(isDocumentNotFoundMessage(""), false);
+  assert.equal(isDocumentNotFoundMessage(null), false);
+  assert.equal(isDocumentNotFoundMessage(undefined), false);
 });
