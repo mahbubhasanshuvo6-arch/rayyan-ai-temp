@@ -28,6 +28,10 @@ import com.getcapacitor.BridgeActivity;
  *   - It is called once, in onCreate, after super.onCreate() has created
  *     the Bridge and its WebView.
  *
+ * Fail-fast: if the Bridge or its WebView is null in onCreate, this throws
+ * an IllegalStateException instead of silently skipping. A silent skip
+ * would leave login persistence broken with no visible error.
+ *
  * This alone is NOT enough for the session to work. The cookie must ALSO be
  * SameSite=None; Secure (see supabase/functions/session-manager/index.ts):
  * even with third-party cookies accepted, a SameSite=Lax cookie is never
@@ -51,13 +55,18 @@ public class MainActivity extends BridgeActivity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
 
-        // Allow third-party cookies ONLY for this app's WebView. The null
-        // checks guard against the Bridge/WebView not being ready yet; if
-        // either is null, the call is skipped (the cookie will not be
-        // stored, and login persistence will fail — see the class comment).
-        if (getBridge() != null && getBridge().getWebView() != null) {
-            WebView webView = getBridge().getWebView();
-            CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true);
+        // Allow third-party cookies ONLY for this app's WebView.
+        // FAIL FAST: if the Bridge or its WebView is null, throw an
+        // IllegalStateException instead of silently skipping. A silent skip
+        // would leave login persistence broken with no visible error; an
+        // explicit failure makes the problem obvious at startup.
+        if (getBridge() == null) {
+            throw new IllegalStateException("Rayyan AI MainActivity: Bridge is null — cannot enable third-party cookies. Login persistence will fail.");
         }
+        WebView webView = getBridge().getWebView();
+        if (webView == null) {
+            throw new IllegalStateException("Rayyan AI MainActivity: Bridge WebView is null — cannot enable third-party cookies. Login persistence will fail.");
+        }
+        CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true);
     }
 }
