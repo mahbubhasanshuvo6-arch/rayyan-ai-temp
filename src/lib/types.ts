@@ -132,6 +132,11 @@ export interface UserDocument {
   status: string;
   summary: string | null;
   extracted_text: string | null;
+  title: string;
+  chunk_count: number;
+  error_message: string | null;
+  client_upload_id: string | null;
+  file_sha256: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -151,7 +156,7 @@ export interface Project {
 export interface GeneratedFile {
   id: string;
   project_id: string;
-  user_id: string | null;
+  user_id: string;
   path: string;
   language: string;
   content: string;
