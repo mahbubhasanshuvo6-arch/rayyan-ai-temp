@@ -141,6 +141,30 @@ jobs:
             echo "colors.xml already exists"
           fi
 
+      - name: Apply MainActivity cookie patch
+        run: |
+          PATCH="android-patch/MainActivity.java"
+          DEST="android/app/src/main/java/com/rayyanai/app/MainActivity.java"
+          if [ ! -f "$PATCH" ]; then
+            echo "Error: MainActivity patch not found at $PATCH"
+            exit 1
+          fi
+          if [ ! -f "$DEST" ]; then
+            echo "Error: Destination MainActivity.java not found at $DEST"
+            exit 1
+          fi
+          cp "$PATCH" "$DEST"
+          echo "MainActivity patch applied."
+
+      - name: Verify MainActivity cookie patch
+        run: |
+          DEST="android/app/src/main/java/com/rayyanai/app/MainActivity.java"
+          grep -q 'setAcceptThirdPartyCookies' "$DEST" || { echo "Error: setAcceptThirdPartyCookies NOT found in MainActivity.java — patch not applied"; exit 1; }
+          grep -q 'package com.rayyanai.app;' "$DEST" || { echo "Error: wrong package in MainActivity.java"; exit 1; }
+          grep -q 'extends BridgeActivity' "$DEST" || { echo "Error: MainActivity does not extend BridgeActivity"; exit 1; }
+          grep -q 'IllegalStateException' "$DEST" || { echo "Error: fail-fast IllegalStateException NOT found in MainActivity.java — patch is the old silent-skip version"; exit 1; }
+          echo "MainActivity patch verified."
+
       - name: Build debug APK
         working-directory: android
         run: ./gradlew assembleDebug --no-daemon
