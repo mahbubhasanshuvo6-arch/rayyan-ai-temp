@@ -267,12 +267,12 @@ export default function ChatPage() {
       setDocProcessing(true);
       const authToken = session?.access_token ?? import.meta.env.VITE_SUPABASE_ANON_KEY;
       for (const file of docFiles) {
-        if (file.size > 10 * 1024 * 1024) {
-          setAttachmentError(`"${file.name}" — ফাইলের সাইজ 10 MB এর বেশি হতে পারবে না।`);
+        if (file.size > 5 * 1024 * 1024) {
+          setAttachmentError(`"${file.name}" — ফাইলের সাইজ 5 MB এর বেশি হতে পারবে না।`);
           continue;
         }
         try {
-          const extractedText = await extractFileText(file, authToken, session ? undefined : ownerLabel);
+          const extractedText = await extractFileText(file, authToken);
           const att = await createAttachment(file);
           att.extractedText = extractedText;
           setAttachments((prev) => [...prev, att]);
