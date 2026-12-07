@@ -1,5 +1,9 @@
 // Attachment handling: file validation, reading, and base64 conversion.
 // Gemini supports inline image data (up to ~20MB per image) and text files.
+// PDF files sent to the process-document edge function are limited to 5 MB
+// (aligned with the function, DocumentsPage and the storage bucket).
+
+import { EDGE_URL } from "@/lib/supabase";
 
 export interface Attachment {
   id: string;
@@ -12,7 +16,8 @@ export interface Attachment {
   extractedText?: string; // for PDF attachments, extracted via edge function
 }
 
-export const MAX_FILE_SIZE = 20 * 1024 * 1024; // 20 MB
+export const MAX_FILE_SIZE = 20 * 1024 * 1024; // 20 MB (images / text)
+export const MAX_PDF_SIZE = 5 * 1024 * 1024; // 5 MB (PDF via process-document)
 export const MAX_TOTAL_SIZE = 50 * 1024 * 1024; // 50 MB total
 export const MAX_ATTACHMENTS = 5;
 
@@ -66,8 +71,10 @@ export function validateFile(file: File, currentTotal: number, currentCount: num
   if (!isSupportedType(file.type, file.name)) {
     return { ok: false, error: `"${file.name}" — এই ধরনের ফাইল সমর্থিত নয়। ছবি বা টেক্সট ফাইল ব্যবহার করুন।` };
   }
-  if (file.size > MAX_FILE_SIZE) {
-    return { ok: false, error: `"${file.name}" — ফাইলের সাইজ ${formatFileSize(file.size)}। সর্বোচ্চ ${formatFileSize(MAX_FILE_SIZE)} অনুমোদিত।` };
+  // PDFs go through process-document (5 MB); images/text keep the 20 MB limit.
+  const maxForType = isPdfType(file.type, file.name) ? MAX_PDF_SIZE : MAX_FILE_SIZE;
+  if (file.size > maxForType) {
+    return { ok: false, error: `"${file.name}" — ফাইলের সাইজ ${formatFileSize(file.size)}। সর্বোচ্চ ${formatFileSize(maxForType)} অনুমোদিত।` };
   }
   if (currentTotal + file.size > MAX_TOTAL_SIZE) {
     return { ok: false, error: `মোট ফাইল সাইজ ${formatFileSize(MAX_TOTAL_SIZE)} অতিক্রম করবে।` };
@@ -93,6 +100,16 @@ export function readFileAsText(file: File): Promise<string> {
   });
 }
 
+// Compute the SHA-256 hash (hex) of a file's bytes, for upload idempotency
+// (the process-document function uses it to detect a duplicate upload).
+export async function computeFileSha256(file: File): Promise<string> {
+  const buf = await file.arrayBuffer();
+  const hash = await crypto.subtle.digest("SHA-256", buf);
+  return Array.from(new Uint8Array(hash))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
 export async function createAttachment(file: File): Promise<Attachment> {
   const isImage = isImageType(file.type, file.name);
   const isPdf = isPdfType(file.type, file.name);
@@ -109,12 +126,16 @@ export async function createAttachment(file: File): Promise<Attachment> {
 }
 
 // Extract text from a PDF (or TXT) file via the process-document edge function.
-// Returns the extracted text, or throws on failure.
+// The call goes through the Preview Worker (EDGE_URL). Requires a valid user
+// JWT (authToken); anonymous access is not supported. Returns the extracted
+// text, or throws on failure.
 export async function extractFileText(
   file: File,
   authToken: string,
-  ownerLabel?: string,
 ): Promise<string> {
+  if (file.size > MAX_PDF_SIZE) {
+    throw new Error(`"${file.name}" — ফাইলের সাইজ ${formatFileSize(file.size)}। PDF-এর সর্বোচ্চ ${formatFileSize(MAX_PDF_SIZE)} অনুমোদিত।`);
+  }
   const arrayBuffer = await file.arrayBuffer();
   const bytes = new Uint8Array(arrayBuffer);
   let binary = "";
@@ -124,22 +145,20 @@ export async function extractFileText(
   }
   const base64 = btoa(binary);
 
-  const body: Record<string, unknown> = {
-    action: "extract",
-    file: base64,
-    fileName: file.name,
-  };
-  if (ownerLabel) body.ownerLabel = ownerLabel;
-
   const res = await fetch(
-    `${import.meta.env.VITE_SUPABASE_URL}/functions/v1/process-document`,
+    `${EDGE_URL}/process-document`,
     {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
         Authorization: `Bearer ${authToken}`,
+        apikey: import.meta.env.VITE_SUPABASE_ANON_KEY,
       },
-      body: JSON.stringify(body),
+      body: JSON.stringify({
+        action: "extract",
+        file: base64,
+        fileName: file.name,
+      }),
     },
   );
 
