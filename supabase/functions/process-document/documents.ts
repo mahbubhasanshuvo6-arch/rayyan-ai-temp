@@ -213,3 +213,15 @@ export function detectDuplicateConstraint(errorMessage: string): DuplicateConstr
   }
   return null;
 }
+
+// --- Delete finalize error classification ------------------------------------
+// A concurrent delete can finalize first (deleting the row). The second
+// delete's finalize then raises 'document_not_found_or_forbidden' because
+// the row is already gone. That is the desired end state (the document IS
+// deleted), so it maps to HTTP 404, not 500. Any other finalize error is a
+// real failure (500) — the row remains claimed for the cleanup job.
+// (F1 fix, 2026-12-07: the finalize handler previously returned 500 for
+// every error, so a concurrent delete could return 500 instead of 404.)
+export function isDocumentNotFoundMessage(message: string | null | undefined): boolean {
+  return typeof message === "string" && message.includes("document_not_found_or_forbidden");
+}
