@@ -55,6 +55,9 @@ jobs:
       - name: Documents cleanup worker unit tests
         run: node --experimental-strip-types --test supabase/functions/document-cleanup/cleanup.test.ts
 
+      - name: Documents migration SQL guard tests
+        run: node --experimental-strip-types --test supabase/functions/document-cleanup/documents-migration.test.ts
+
       - name: Preview Worker bundle dry-run
         run: npx wrangler@4 deploy --dry-run --config wrangler.preview.toml
         env:
