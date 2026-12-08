@@ -241,6 +241,7 @@ END;
 $$;
 
 REVOKE ALL ON FUNCTION public.reprocess_document(uuid, uuid, text, text, text, bigint, text, text, text, jsonb) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.reprocess_document(uuid, uuid, text, text, text, bigint, text, text, text, jsonb) FROM anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.reprocess_document(uuid, uuid, text, text, text, bigint, text, text, text, jsonb) TO service_role;
 
 -- 5. RPC: atomically insert a NEW document + chunks (new uploads).
@@ -328,6 +329,7 @@ END;
 $$;
 
 REVOKE ALL ON FUNCTION public.insert_document_with_chunks(uuid, text, text, text, bigint, text, text, uuid, text, jsonb) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.insert_document_with_chunks(uuid, text, text, text, bigint, text, text, uuid, text, jsonb) FROM anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.insert_document_with_chunks(uuid, text, text, text, bigint, text, text, uuid, text, jsonb) TO service_role;
 
 -- 6. RPC: claim a document for deletion (Delete phase 1 — lifecycle lock).
@@ -369,6 +371,7 @@ END;
 $$;
 
 REVOKE ALL ON FUNCTION public.claim_document_for_delete(uuid, uuid) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.claim_document_for_delete(uuid, uuid) FROM anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.claim_document_for_delete(uuid, uuid) TO service_role;
 
 -- 7. RPC: finalize a claimed deletion (Delete phase 2).
@@ -411,6 +414,7 @@ END;
 $$;
 
 REVOKE ALL ON FUNCTION public.finalize_document_delete(uuid, uuid, text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.finalize_document_delete(uuid, uuid, text) FROM anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.finalize_document_delete(uuid, uuid, text) TO service_role;
 
 COMMIT;
