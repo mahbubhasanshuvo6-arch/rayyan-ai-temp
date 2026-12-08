@@ -58,17 +58,17 @@ jobs:
       - name: Documents migration SQL guard tests
         run: node --experimental-strip-types --test supabase/functions/document-cleanup/documents-migration.test.ts
 
-      - name: Preview Worker bundle dry-run
-        run: npx wrangler@4 deploy --dry-run --config wrangler.preview.toml
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-
       - name: Build web app
         run: npm run build
         env:
           VITE_SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL }}
           VITE_SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY }}
+
+      - name: Preview Worker bundle dry-run
+        run: npx wrangler@4 deploy --dry-run --config wrangler.preview.toml
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
