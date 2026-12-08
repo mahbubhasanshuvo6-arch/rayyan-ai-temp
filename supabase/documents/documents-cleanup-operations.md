@@ -53,10 +53,9 @@ deleted.
 3. Deploy `process-document` and `cleanup-document-operations`; both
    validate the Worker shared secret in code. The cleanup function uses
    `verify_jwt=false` plus the custom shared-secret header.
-4. In the Cloudflare Dashboard for `rayyan-ai-worker-preview`, add the
-   variable `SUPABASE_PUBLISHABLE_KEY` using the Preview project's
-   publishable key. This key is public-safe; do not add a service-role key.
-   Keep the existing `WORKER_SHARED_SECRET` secret in place.
+4. Keep the existing `WORKER_SHARED_SECRET` secret in the Supabase function
+   and Preview Worker. The public-safe `SUPABASE_PUBLISHABLE_KEY` is a Worker
+   variable in `wrangler.preview.toml`; it is not a frontend build variable.
 5. Deploy the separate Preview Worker so the 15-minute cron trigger is active.
    Do NOT deploy the Production Worker.
 
