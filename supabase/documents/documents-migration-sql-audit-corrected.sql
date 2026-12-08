@@ -57,7 +57,11 @@ UPDATE public.documents SET title = regexp_replace(file_name, '\.[^.]*$', '') WH
 -- [F1] UNIQUE(id, user_id) — required so the composite FK in document_chunks can reference it.
 DO $$
 BEGIN
-  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'documents_id_user_id_key') THEN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conname = 'documents_id_user_id_key'
+      AND conrelid = 'public.documents'::regclass
+  ) THEN
     ALTER TABLE public.documents ADD CONSTRAINT documents_id_user_id_key UNIQUE (id, user_id);
   END IF;
 END $$;
