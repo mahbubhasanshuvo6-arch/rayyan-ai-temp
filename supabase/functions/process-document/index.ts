@@ -465,11 +465,12 @@ Deno.serve(async (req: Request) => {
       return json({ error: "Failed to start upload. Please try again." }, 500, origin);
     }
     const uploadOpId = (opRow as { id: string }).id;
-    async function markUploadOp(status: "committed" | "cleaned") {
+    async function markUploadOp(status: "cleaned") {
       await serviceClient
         .from("upload_operations")
         .update({ status, updated_at: new Date().toISOString() })
-        .eq("id", uploadOpId);
+        .eq("id", uploadOpId)
+        .in("status", ["pending", "processing", "cleaning"]);
     }
 
     // ---- Upload to staging (temp) storage. The live document is untouched. ----
@@ -481,10 +482,22 @@ Deno.serve(async (req: Request) => {
       });
 
     if (uploadError) {
-      // Leave the operation 'pending' — the cleanup job will verify/remove
-      // any partial file.
+      // Leave the operation 'pending' — cleanup will claim it after the stale window.
       console.error("Storage upload error:", uploadError.message);
       return json({ error: "File upload failed. Please try again." }, 500, origin);
+    }
+
+    // Compare-and-set handoff: the cleanup worker can only claim old pending rows.
+    const { data: processingOp, error: processingErr } = await serviceClient
+      .from("upload_operations")
+      .update({ status: "processing", updated_at: new Date().toISOString() })
+      .eq("id", uploadOpId)
+      .eq("status", "pending")
+      .select("id")
+      .maybeSingle();
+    if (processingErr || !processingOp) {
+      console.error("Upload operation claim lost:", processingErr?.message ?? "already claimed by cleanup");
+      return json({ error: "Upload expired during processing. Please retry the upload." }, 409, origin);
     }
 
     // ---- Extract text + validate + chunk IN MEMORY (no DB writes yet) ----
@@ -542,6 +555,7 @@ Deno.serve(async (req: Request) => {
         {
           p_document_id: existingDocId,
           p_user_id: userId,
+          p_upload_operation_id: uploadOpId,
           p_title: title,
           p_file_name: fileName,
           p_file_type: detectedType,
@@ -563,7 +577,7 @@ Deno.serve(async (req: Request) => {
         old_storage_path: string | null;
         orphan_outbox_id: string | null;
       };
-      await markUploadOp("committed");
+      // The RPC commits this operation row atomically with the documents/chunks update.
 
       // Only AFTER the RPC commits: delete the old storage file.
       if (row.old_storage_path && row.old_storage_path !== storagePath) {
@@ -607,6 +621,7 @@ Deno.serve(async (req: Request) => {
         p_storage_path: storagePath,
         p_file_sha256: fileHash,
         p_client_upload_id: clientUploadId,
+        p_upload_operation_id: uploadOpId,
         p_extracted_text: cleanedSlice,
         p_chunks: entries,
       },
@@ -620,7 +635,7 @@ Deno.serve(async (req: Request) => {
       );
     }
     const row = data[0] as { document_id: string; chunk_count: number; status: string };
-    await markUploadOp("committed");
+    // The RPC commits this operation row atomically with the new document/chunks.
     const result: ProcessResult = {
       documentId: row.document_id,
       chunkCount: row.chunk_count,
