@@ -54,7 +54,11 @@ async function processUploadOperation(
     console.error("[rayyan-cleanup] rejected unsafe upload operation path", row.id);
     const { error } = await serviceClient
       .from("upload_operations")
-      .update({ status: "cleaned", updated_at: new Date().toISOString() })
+      .update({
+        status: "blocked",
+        error_message: "blocked: unsafe storage path; manual review required",
+        updated_at: new Date().toISOString(),
+      })
       .eq("id", row.id)
       .eq("status", "cleaning");
     return { cleaned: false, deferred: false, error: !!error };
