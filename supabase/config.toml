@@ -10,3 +10,6 @@ verify_jwt = false
 [functions.agent-run]
 verify_jwt = true
 
+
+[functions.cleanup-document-operations]
+verify_jwt = false
