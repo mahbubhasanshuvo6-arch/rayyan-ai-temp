@@ -4,9 +4,9 @@
 // Branch: build-test/preview-01
 // Scope: serves the Preview frontend (Workers Static Assets) and proxies
 //   /functions/v1/* to the fixed Supabase upstream, so the session cookie
-//   is first-party. No open proxy. The only secret is WORKER_SHARED_SECRET,
-//   injected into the upstream request for /functions/v1/process-document
-//   only (never in source code, never logged).
+//   is first-party. No open proxy. WORKER_SHARED_SECRET is injected on the
+//   browser proxy route only for process-document; the scheduled event uses
+//   it separately for the internal cleanup function. Neither is logged.
 //   Deploy only with MD's separate approval.
 // ============================================================================
 // Rules (Same-site Plan §6.6/§6.7/§6.10/§6.11 + MD's implementation order):
@@ -42,11 +42,10 @@ const UPSTREAM = "https://yykeusyzjmdguimyztkj.supabase.co";
 
 // --- Worker environment --------------------------------------------------------
 // WORKER_SHARED_SECRET is set as a Cloudflare Worker secret (never in source
-// code). It is injected into the upstream request ONLY for
-// /functions/v1/process-document, so the Supabase function can verify the
-// call came through this Worker. (WORKER_SHARED_SECRET_PREVIOUS is only set
-// on the Supabase function side during secret rotation; the Worker never
-// reads it.)
+// code). Browser proxy calls inject it only for process-document. The
+// scheduled handler also sends it to cleanup-document-operations. The
+// publishable gateway key is a public-safe Worker variable, not a secret.
+// WORKER_SHARED_SECRET_PREVIOUS is only set on the Supabase function side.
 interface Env {
   WORKER_SHARED_SECRET: string;
   SUPABASE_PUBLISHABLE_KEY: string;
