@@ -25,6 +25,8 @@ Worker shared secret is stored in source or sent to browser code.
 - `cleaning`: a service-role-only claim RPC acquired the row lock and claimed
   an old, unreferenced temporary object for cleanup.
 - `cleaned`: the temporary Storage object has been removed.
+- `blocked`: path validation failed; no object was removed and the row is
+  retained for manual review. This state is intentionally excluded from retries.
 
 The process function changes pending -> processing with a compare-and-set
 update. The final RPC only commits an operation still in processing. The
