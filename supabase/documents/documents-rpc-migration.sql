@@ -466,8 +466,8 @@ BEGIN
         SELECT 1 FROM public.documents d WHERE d.storage_path = u.storage_path
       )
     ORDER BY u.updated_at ASC
-    FOR UPDATE SKIP LOCKED
     LIMIT LEAST(GREATEST(COALESCE(p_limit, 25), 1), 100)
+    FOR UPDATE SKIP LOCKED
   ),
   claimed AS (
     UPDATE public.upload_operations u
@@ -502,9 +502,12 @@ BEGIN
     FROM public.storage_orphan_outbox o
     WHERE o.resolved_at IS NULL
       AND (o.claimed_at IS NULL OR o.claimed_at < p_stale_before)
+      AND NOT EXISTS (
+        SELECT 1 FROM public.documents d WHERE d.storage_path = o.storage_path
+      )
     ORDER BY o.created_at ASC
-    FOR UPDATE SKIP LOCKED
     LIMIT LEAST(GREATEST(COALESCE(p_limit, 25), 1), 100)
+    FOR UPDATE SKIP LOCKED
   ),
   claimed AS (
     UPDATE public.storage_orphan_outbox o
