@@ -49,6 +49,7 @@ const UPSTREAM = "https://yykeusyzjmdguimyztkj.supabase.co";
 // reads it.)
 interface Env {
   WORKER_SHARED_SECRET: string;
+  SUPABASE_PUBLISHABLE_KEY: string;
 }
 
 // --- Endpoint allowlist ------------------------------------------------------
@@ -353,5 +354,42 @@ export default {
       status: upstreamRes.status,
       headers: outHeaders,
     });
+  },
+
+  // Internal scheduled maintenance; not exposed through the browser fetch allowlist.
+  async scheduled(_controller: unknown, env: Env): Promise<void> {
+    if (!env.WORKER_SHARED_SECRET || !env.SUPABASE_PUBLISHABLE_KEY) {
+      console.error("[rayyan-cleanup] scheduled cleanup is not configured");
+      return;
+    }
+    try {
+      const response = await fetch(UPSTREAM + "/functions/v1/cleanup-document-operations", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "apikey": env.SUPABASE_PUBLISHABLE_KEY,
+          "X-Rayyan-Worker-Auth": env.WORKER_SHARED_SECRET,
+        },
+        body: JSON.stringify({ batchSize: 25 }),
+        redirect: "error",
+      });
+      if (!response.ok) {
+        console.error("[rayyan-cleanup] invocation failed status=" + response.status);
+        return;
+      }
+      const result = await response.json() as {
+        processed?: number; cleanedUploads?: number; cleanedOrphans?: number;
+        deferred?: number; errors?: number;
+      };
+      console.log("[rayyan-cleanup] run", {
+        processed: result.processed ?? 0,
+        cleanedUploads: result.cleanedUploads ?? 0,
+        cleanedOrphans: result.cleanedOrphans ?? 0,
+        deferred: result.deferred ?? 0,
+        errors: result.errors ?? 0,
+      });
+    } catch (error) {
+      console.error("[rayyan-cleanup] invocation failed", error instanceof Error ? error.message : "unknown");
+    }
   },
 };
