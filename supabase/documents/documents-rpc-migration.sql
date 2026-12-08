@@ -89,7 +89,7 @@ CREATE TABLE IF NOT EXISTS public.upload_operations (
 ALTER TABLE public.upload_operations DROP CONSTRAINT IF EXISTS upload_operations_status_check;
 ALTER TABLE public.upload_operations
   ADD CONSTRAINT upload_operations_status_check
-  CHECK (status IN ('pending', 'processing', 'cleaning', 'committed', 'cleaned'));
+  CHECK (status IN ('pending', 'processing', 'cleaning', 'committed', 'cleaned', 'blocked'));
 ALTER TABLE public.upload_operations ENABLE ROW LEVEL SECURITY;
 -- No policy for authenticated/anon (default-deny). service_role bypasses RLS.
 -- [Privilege hardening, 2026-12-08 ChatGPT preflight] Same as storage_orphan_outbox:
@@ -448,7 +448,7 @@ RETURNS TABLE (id uuid, storage_path text, user_id uuid)
 LANGUAGE plpgsql
 SECURITY INVOKER
 SET search_path = public
-AS $
+AS $$
 BEGIN
   UPDATE public.upload_operations u
   SET document_id = d.id, status = 'committed', updated_at = now()
@@ -478,7 +478,7 @@ BEGIN
   )
   SELECT claimed.id, claimed.storage_path, claimed.user_id FROM claimed;
 END;
-$;
+$$;
 
 REVOKE ALL ON FUNCTION public.claim_stale_upload_operations(timestamptz, integer) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.claim_stale_upload_operations(timestamptz, integer) FROM anon, authenticated;
@@ -494,8 +494,17 @@ RETURNS TABLE (id uuid, storage_path text, document_id uuid, user_id uuid)
 LANGUAGE plpgsql
 SECURITY INVOKER
 SET search_path = public
-AS $
+AS $$
 BEGIN
+  -- Resolve, but never delete, any outbox item whose path is currently live.
+  UPDATE public.storage_orphan_outbox o
+  SET resolved_at = now(),
+      resolution_note = 'retained: storage path is still referenced by a document'
+  WHERE o.resolved_at IS NULL
+    AND EXISTS (
+      SELECT 1 FROM public.documents d WHERE d.storage_path = o.storage_path
+    );
+
   RETURN QUERY
   WITH candidates AS (
     SELECT o.id
@@ -518,7 +527,7 @@ BEGIN
   )
   SELECT claimed.id, claimed.storage_path, claimed.document_id, claimed.user_id FROM claimed;
 END;
-$;
+$$;
 
 REVOKE ALL ON FUNCTION public.claim_storage_orphan_outbox(timestamptz, integer) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.claim_storage_orphan_outbox(timestamptz, integer) FROM anon, authenticated;
