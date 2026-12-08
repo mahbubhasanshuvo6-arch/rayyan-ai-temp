@@ -36,6 +36,12 @@
 -- ever proves unworkable, the fallback is SECURITY DEFINER with the same
 -- SET search_path = public and the same EXECUTE grants (see the earlier
 -- review's hardened DEFINER design).
+--
+-- PRIVILEGE HARDENING (2026-12-08, ChatGPT preflight): storage_orphan_outbox and
+-- upload_operations now REVOKE ALL from anon + authenticated. Live pg_default_acl
+-- grants anon/authenticated/service_role = arwdDxtm on new tables in public schema;
+-- RLS default-deny blocks row access but not REFERENCES/TRIGGER/MAINTAIN.
+-- service_role keeps its default privileges (Edge Function needs them).
 -- ============================================================================
 
 BEGIN;
@@ -59,6 +65,12 @@ ALTER TABLE public.storage_orphan_outbox ENABLE ROW LEVEL SECURITY;
 -- No policy for authenticated/anon (default-deny). service_role bypasses RLS.
 -- (No GRANT to authenticated/anon. Only the Edge Function via service-role
 --  writes/reads this table.)
+-- [Privilege hardening, 2026-12-08 ChatGPT preflight] REVOKE ALL from anon +
+-- authenticated. Live pg_default_acl grants anon/authenticated/service_role =
+-- arwdDxtm on new tables in public schema, so without this both would hold full
+-- privileges. RLS default-deny blocks row access, but does NOT restrict
+-- REFERENCES/TRIGGER/MAINTAIN. service_role keeps its default privileges.
+REVOKE ALL ON public.storage_orphan_outbox FROM anon, authenticated;
 CREATE INDEX IF NOT EXISTS storage_orphan_outbox_unresolved_idx
   ON public.storage_orphan_outbox (created_at) WHERE resolved_at IS NULL;
 
@@ -76,6 +88,10 @@ CREATE TABLE IF NOT EXISTS public.upload_operations (
 );
 ALTER TABLE public.upload_operations ENABLE ROW LEVEL SECURITY;
 -- No policy for authenticated/anon (default-deny). service_role bypasses RLS.
+-- [Privilege hardening, 2026-12-08 ChatGPT preflight] Same as storage_orphan_outbox:
+-- REVOKE ALL from anon + authenticated (live pg_default_acl grants arwdDxtm).
+-- service_role keeps its default privileges.
+REVOKE ALL ON public.upload_operations FROM anon, authenticated;
 CREATE INDEX IF NOT EXISTS upload_operations_pending_idx
   ON public.upload_operations (created_at) WHERE status = 'pending';
 

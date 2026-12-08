@@ -35,6 +35,14 @@
 --   [F7] Added CHECK constraints on document_chunks (chunk_index >= 0, total_chunks >= 1,
 --        chunk_index < total_chunks) — defense-in-depth; the function already guarantees these.
 --        (Low — hardening only.)
+--   [F8] Privilege hardening (ChatGPT preflight, 2026-12-08): document_chunks grants changed
+--        to REVOKE ALL + GRANT SELECT, and anon explicitly revoked on documents and
+--        document_chunks. Reason: live pg_default_acl grants anon/authenticated/service_role
+--        = arwdDxtm on every new table in public schema, so the old REVOKE (INSERT/UPDATE/
+--        DELETE/TRUNCATE) left authenticated with REFERENCES, TRIGGER, MAINTAIN on
+--        document_chunks, and anon was never revoked at all. RLS does not restrict
+--        REFERENCES/TRIGGER/MAINTAIN. service_role keeps its default privileges (the Edge
+--        Function needs them). (Medium — least-privilege gap; same class as F3.)
 -- No DROP, TRUNCATE or DELETE. Additive only. No other schema or project is touched.
 
 BEGIN;
@@ -62,6 +70,9 @@ CREATE UNIQUE INDEX IF NOT EXISTS documents_user_sha_idx ON public.documents (us
 -- [F3] REVOKE ALL then GRANT SELECT — the only way to guarantee SELECT-only.
 REVOKE ALL ON public.documents FROM authenticated;
 GRANT SELECT ON public.documents TO authenticated;
+-- [F8] anon explicitly revoked — live pg_default_acl would grant anon arwdDxtm on a
+--      recreated table; "anon gets nothing" must be enforced, not assumed.
+REVOKE ALL ON public.documents FROM anon;
 -- (documents_own RLS policy stays as-is; anon gets nothing.)
 
 -- 3. document_chunks
@@ -89,8 +100,13 @@ BEGIN
     CREATE POLICY dc_select_own ON public.document_chunks FOR SELECT TO authenticated USING (auth.uid() = user_id);
   END IF;
 END $$;
+-- [F8] REVOKE ALL (not just INSERT/UPDATE/DELETE/TRUNCATE) from anon + authenticated,
+--      then GRANT SELECT to authenticated only. The old REVOKE left authenticated with
+--      REFERENCES, TRIGGER, MAINTAIN, and anon was never revoked (live pg_default_acl
+--      grants anon arwdDxtm on new tables). RLS does not restrict REFERENCES/TRIGGER/
+--      MAINTAIN. service_role keeps its default privileges (Edge Function needs them).
+REVOKE ALL ON public.document_chunks FROM anon, authenticated;
 GRANT SELECT ON public.document_chunks TO authenticated;
-REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON public.document_chunks FROM authenticated;
 -- [F5] document_chunks_doc_idx removed (redundant with UNIQUE(document_id, chunk_index)).
 CREATE INDEX IF NOT EXISTS document_chunks_user_idx ON public.document_chunks (user_id);
 
