@@ -16,10 +16,10 @@ old project. Use test files only (never a real user document).
 ## Prerequisites (each needs its own approval)
 - P0. Corrected Migration SQL applied to yykeusyzjmdguimyztkj.
 - P1. RPC Migration SQL applied to yykeusyzjmdguimyztkj.
-- P2. process-document deployed (the rewritten index.ts, verify_jwt=true).
-- P3. Preview Worker redeployed (process-document allowlisted, apikey
-  forwarded, WORKER_SHARED_SECRET injected). WORKER_SHARED_SECRET must exist
-  as a Cloudflare Worker secret AND a Supabase Edge Function secret.
+- P2. process-document and cleanup-document-operations deployed. Both validate
+  the Worker shared secret in code; cleanup has verify_jwt=false.
+- P3. Preview Worker redeployed with cron trigger. WORKER_SHARED_SECRET must
+  exist as a Cloudflare Worker secret AND a Supabase Edge Function secret.
 - P4. Two test accounts with JWTs (access tokens). Call them TOKEN_A and
   TOKEN_B. Never put a real password or token in this file.
 
@@ -222,6 +222,31 @@ Steps:
      runbook (section B) and its file is removed.
   3. PASS iff (a) and (b) hold. A true crash-injection test is NOT RUN
      (cannot be forced safely on the managed platform); record it as such.
+
+## Test 10 — Cleanup worker safety + retry recovery
+Goal: prove scheduled cleanup only removes stale, unreferenced temp objects
+and outbox objects, and can retry after a transient Storage removal failure.
+Steps:
+  1. Create one fresh upload_operations row in 'processing' with a live test
+     upload; invoke cleanup immediately. It must remain untouched because it
+     is younger than 15 minutes.
+  2. Complete a new-upload RPC and verify its upload_operations row becomes
+     'committed' in the same transaction as documents + document_chunks.
+  3. Create a test-only stale 'pending' upload operation older than 15 minutes
+     for an unreferenced user-scoped temp path and a corresponding temporary
+     Storage object. Run cleanup; expect status 'cleaned' and object removed.
+  4. Create a stale outbox row for an unreferenced test object. Run cleanup;
+     expect the object removed and resolved_at set. Also create an outbox row
+     whose path is still referenced by a documents row; expect the object
+     retained and the row resolved with a 'retained' note.
+  5. Force one controlled Storage removal failure. Verify the row remains in
+     retryable 'cleaning' / unresolved state, then succeeds after the next
+     stale window. Do not simulate failures by changing global bucket policy.
+  6. Run two cleanup invocations concurrently. Verify FOR UPDATE SKIP LOCKED
+     prevents duplicate claims and no object still referenced by a document
+     is removed.
+  7. PASS only if all state transitions and object checks match; otherwise
+     report exact rows and mark NOT RUN for any unsafe-to-force failure case.
 
 ## Reporting
 For each test, record: the test name, the steps run, the HTTP status codes,
