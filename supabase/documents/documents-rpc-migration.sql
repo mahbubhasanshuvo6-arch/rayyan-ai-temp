@@ -16,10 +16,9 @@
 --      pending rows. (Supersedes the earlier `storage_orphans` proposal,
 --      which was only written by the Edge Function AFTER a failed deletion.)
 --   3. public.upload_operations — temporary upload operation tracking.
---      The Edge Function inserts a 'pending' row BEFORE uploading a temp
---      file, and marks it 'committed' (file became live) or 'cleaned'
---      (file removed) afterwards. A cleanup job resolves stale 'pending'
---      rows by checking whether the file is referenced by any documents row.
+--      State machine: pending -> processing -> committed, or -> cleaning -> cleaned.
+--      The final RPC marks committed in the SAME transaction as documents/chunks.
+--      A cleanup RPC row-locks and claims only stale, unreferenced operations.
 --   4. public.reprocess_document(...) — atomic re-process swap.
 --   5. public.insert_document_with_chunks(...) — atomic new-upload insert.
 --   6. public.claim_document_for_delete(...) — Delete claim (phase 1).
@@ -59,8 +58,10 @@ CREATE TABLE IF NOT EXISTS public.storage_orphan_outbox (
   reason text NOT NULL,
   created_at timestamptz NOT NULL DEFAULT now(),
   resolved_at timestamptz,
-  resolution_note text
+  resolution_note text,
+  claimed_at timestamptz
 );
+ALTER TABLE public.storage_orphan_outbox ADD COLUMN IF NOT EXISTS claimed_at timestamptz;
 ALTER TABLE public.storage_orphan_outbox ENABLE ROW LEVEL SECURITY;
 -- No policy for authenticated/anon (default-deny). service_role bypasses RLS.
 -- (No GRANT to authenticated/anon. Only the Edge Function via service-role
@@ -80,12 +81,15 @@ CREATE TABLE IF NOT EXISTS public.upload_operations (
   storage_path text NOT NULL,
   document_id uuid,
   user_id uuid NOT NULL,
-  status text NOT NULL DEFAULT 'pending'
-    CHECK (status IN ('pending', 'committed', 'cleaned')),
+  status text NOT NULL DEFAULT 'pending',
   created_at timestamptz NOT NULL DEFAULT now(),
   updated_at timestamptz NOT NULL DEFAULT now(),
   error_message text
 );
+ALTER TABLE public.upload_operations DROP CONSTRAINT IF EXISTS upload_operations_status_check;
+ALTER TABLE public.upload_operations
+  ADD CONSTRAINT upload_operations_status_check
+  CHECK (status IN ('pending', 'processing', 'cleaning', 'committed', 'cleaned'));
 ALTER TABLE public.upload_operations ENABLE ROW LEVEL SECURITY;
 -- No policy for authenticated/anon (default-deny). service_role bypasses RLS.
 -- [Privilege hardening, 2026-12-08 ChatGPT preflight] Same as storage_orphan_outbox:
@@ -112,6 +116,7 @@ CREATE INDEX IF NOT EXISTS upload_operations_pending_idx
 CREATE OR REPLACE FUNCTION public.reprocess_document(
   p_document_id uuid,
   p_user_id uuid,
+  p_upload_operation_id uuid,
   p_title text,
   p_file_name text,
   p_file_type text,
@@ -236,13 +241,20 @@ BEGIN
     RETURNING id INTO v_orphan_outbox_id;
   END IF;
 
+  UPDATE public.upload_operations
+  SET document_id = p_document_id, status = 'committed', updated_at = now()
+  WHERE id = p_upload_operation_id AND user_id = p_user_id AND status = 'processing';
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'upload_operation_not_claimed' USING ERRCODE = 'P0001';
+  END IF;
+
   RETURN QUERY SELECT p_document_id, v_chunk_count, 'ready'::text, v_old_storage_path, v_orphan_outbox_id;
 END;
 $$;
 
-REVOKE ALL ON FUNCTION public.reprocess_document(uuid, uuid, text, text, text, bigint, text, text, text, jsonb) FROM PUBLIC;
-REVOKE ALL ON FUNCTION public.reprocess_document(uuid, uuid, text, text, text, bigint, text, text, text, jsonb) FROM anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.reprocess_document(uuid, uuid, text, text, text, bigint, text, text, text, jsonb) TO service_role;
+REVOKE ALL ON FUNCTION public.reprocess_document(uuid, uuid, uuid, text, text, text, bigint, text, text, text, jsonb) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.reprocess_document(uuid, uuid, uuid, text, text, text, bigint, text, text, text, jsonb) FROM anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.reprocess_document(uuid, uuid, uuid, text, text, text, bigint, text, text, text, jsonb) TO service_role;
 
 -- 5. RPC: atomically insert a NEW document + chunks (new uploads).
 --    Same atomicity. A unique-violation (23505) rolls back and propagates
@@ -256,6 +268,7 @@ CREATE OR REPLACE FUNCTION public.insert_document_with_chunks(
   p_storage_path text,
   p_file_sha256 text,
   p_client_upload_id uuid,
+  p_upload_operation_id uuid,
   p_extracted_text text,
   p_chunks jsonb
 )
@@ -324,13 +337,20 @@ BEGIN
     c->>'category'
   FROM jsonb_array_elements(p_chunks) AS c;
 
+  UPDATE public.upload_operations
+  SET document_id = v_document_id, status = 'committed', updated_at = now()
+  WHERE id = p_upload_operation_id AND user_id = p_user_id AND status = 'processing';
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'upload_operation_not_claimed' USING ERRCODE = 'P0001';
+  END IF;
+
   RETURN QUERY SELECT v_document_id, v_chunk_count, 'ready'::text;
 END;
 $$;
 
-REVOKE ALL ON FUNCTION public.insert_document_with_chunks(uuid, text, text, text, bigint, text, text, uuid, text, jsonb) FROM PUBLIC;
-REVOKE ALL ON FUNCTION public.insert_document_with_chunks(uuid, text, text, text, bigint, text, text, uuid, text, jsonb) FROM anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.insert_document_with_chunks(uuid, text, text, text, bigint, text, text, uuid, text, jsonb) TO service_role;
+REVOKE ALL ON FUNCTION public.insert_document_with_chunks(uuid, text, text, text, bigint, text, text, uuid, uuid, text, jsonb) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.insert_document_with_chunks(uuid, text, text, text, bigint, text, text, uuid, uuid, text, jsonb) FROM anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.insert_document_with_chunks(uuid, text, text, text, bigint, text, text, uuid, uuid, text, jsonb) TO service_role;
 
 -- 6. RPC: claim a document for deletion (Delete phase 1 — lifecycle lock).
 --    Locks the row (FOR UPDATE), verifies ownership, and marks the document
@@ -417,6 +437,90 @@ REVOKE ALL ON FUNCTION public.finalize_document_delete(uuid, uuid, text) FROM PU
 REVOKE ALL ON FUNCTION public.finalize_document_delete(uuid, uuid, text) FROM anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.finalize_document_delete(uuid, uuid, text) TO service_role;
 
+
+-- 8. Claim stale upload operations for safe crash recovery.
+--    Upload RPC commit and cleanup claim serialize on the same operation row.
+CREATE OR REPLACE FUNCTION public.claim_stale_upload_operations(
+  p_stale_before timestamptz,
+  p_limit integer DEFAULT 25
+)
+RETURNS TABLE (id uuid, storage_path text, user_id uuid)
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = public
+AS $
+BEGIN
+  UPDATE public.upload_operations u
+  SET document_id = d.id, status = 'committed', updated_at = now()
+  FROM public.documents d
+  WHERE u.storage_path = d.storage_path
+    AND u.status IN ('pending', 'processing', 'cleaning');
+
+  RETURN QUERY
+  WITH candidates AS (
+    SELECT u.id
+    FROM public.upload_operations u
+    WHERE u.status IN ('pending', 'processing', 'cleaning')
+      AND u.updated_at < p_stale_before
+      AND NOT EXISTS (
+        SELECT 1 FROM public.documents d WHERE d.storage_path = u.storage_path
+      )
+    ORDER BY u.updated_at ASC
+    FOR UPDATE SKIP LOCKED
+    LIMIT LEAST(GREATEST(COALESCE(p_limit, 25), 1), 100)
+  ),
+  claimed AS (
+    UPDATE public.upload_operations u
+    SET status = 'cleaning', updated_at = now()
+    FROM candidates c
+    WHERE u.id = c.id
+    RETURNING u.id, u.storage_path, u.user_id
+  )
+  SELECT claimed.id, claimed.storage_path, claimed.user_id FROM claimed;
+END;
+$;
+
+REVOKE ALL ON FUNCTION public.claim_stale_upload_operations(timestamptz, integer) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.claim_stale_upload_operations(timestamptz, integer) FROM anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.claim_stale_upload_operations(timestamptz, integer) TO service_role;
+
+-- 9. Claim unresolved orphan-file records. Failed claims can retry after the
+--    claim timestamp ages; concurrent workers skip rows locked by another run.
+CREATE OR REPLACE FUNCTION public.claim_storage_orphan_outbox(
+  p_stale_before timestamptz,
+  p_limit integer DEFAULT 25
+)
+RETURNS TABLE (id uuid, storage_path text, document_id uuid, user_id uuid)
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = public
+AS $
+BEGIN
+  RETURN QUERY
+  WITH candidates AS (
+    SELECT o.id
+    FROM public.storage_orphan_outbox o
+    WHERE o.resolved_at IS NULL
+      AND (o.claimed_at IS NULL OR o.claimed_at < p_stale_before)
+    ORDER BY o.created_at ASC
+    FOR UPDATE SKIP LOCKED
+    LIMIT LEAST(GREATEST(COALESCE(p_limit, 25), 1), 100)
+  ),
+  claimed AS (
+    UPDATE public.storage_orphan_outbox o
+    SET claimed_at = now()
+    FROM candidates c
+    WHERE o.id = c.id
+    RETURNING o.id, o.storage_path, o.document_id, o.user_id
+  )
+  SELECT claimed.id, claimed.storage_path, claimed.document_id, claimed.user_id FROM claimed;
+END;
+$;
+
+REVOKE ALL ON FUNCTION public.claim_storage_orphan_outbox(timestamptz, integer) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.claim_storage_orphan_outbox(timestamptz, integer) FROM anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.claim_storage_orphan_outbox(timestamptz, integer) TO service_role;
+
 COMMIT;
 
 -- ============================================================================
@@ -439,7 +543,8 @@ COMMIT;
 --      - not referenced -> delete the storage object, mark 'cleaned'.
 --    SELECT id, storage_path, document_id, user_id, created_at
 --    FROM public.upload_operations
---    WHERE status = 'pending' AND created_at < now() - interval '15 minutes'
+--    WHERE status IN ('pending', 'processing', 'cleaning')
+      AND updated_at < now() - interval '15 minutes'
 --    ORDER BY created_at;
 --
 -- C. Stale delete claims (claim succeeded but finalize never ran, e.g. the
