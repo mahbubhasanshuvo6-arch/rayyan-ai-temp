@@ -47,6 +47,7 @@
 // Knowledge Base upgrade: shared + private search, document chunks, Groq injection.
 
 import { createClient } from "npm:@supabase/supabase-js@2.57.4";
+import { fallbackOutputTokens, isBlockedAdultHost, shouldSearchWeb } from "./chat-policy.ts";
 
 // Phase 1 (security): CORS is restricted to the app's own origins — the
 // same ALLOWED_ORIGINS list session-manager uses. CORS is never a
@@ -1164,7 +1165,8 @@ async function handleChatStream(ctx: ChatStreamContext): Promise<Response> {
     const firstModel = fastFirst ? FAST_TEXT_MODEL : s.model;
     const firstMax = fastFirst ? FAST_MAX_TOKENS : s.max_tokens;
     const secondModel = fastFirst ? s.model : FAST_TEXT_MODEL;
-    const secondMax = fastFirst ? s.max_tokens : FAST_MAX_TOKENS;
+    // Preserve the configured budget when a hard answer falls back to the fast model.
+        const secondMax = fallbackOutputTokens(route, s.max_tokens);
     if (GROQ_KEY && Date.now() >= groqCooldownUntil) {
       attempts.push({
         name: "groq",
@@ -1854,6 +1856,7 @@ function isBlockedTavilyResult(r: TavilyResult): boolean {
       return r.url.toLowerCase();
     }
   })();
+  if (isBlockedAdultHost(host)) return true;
   if (ADULT_DOMAIN_BLOCKLIST.some((d) => host.includes(d))) return true;
   const haystack = `${r.title}\n${r.url}\n${r.content}`;
   return ADULT_CONTENT_PATTERN.test(haystack);
@@ -2633,7 +2636,7 @@ Deno.serve(async (req: Request) => {
           'You have a web research tool with two modes.\n' +
           '(A) To SEARCH the web, include this block as your ONLY reply that turn:\n' +
           '```tool\n{"tool":"web_search","args":{"query":"your search query in English"},"requiresConfirmation":false}\n```\n' +
-          'IMPORTANT: Only use web search when the user EXPLICITLY asks to search the web, OR asks about current/recent events, live data, news, today\'s date, latest versions, or facts that change over time. Do NOT use web search for general knowledge, explanations, coding help, math, opinions, or questions you can answer from training data. Most questions do NOT need a web search.\n' +
+          'IMPORTANT: Only use web search when the user EXPLICITLY asks to search the web, OR asks about current/recent events, live data, news, today\'s date, latest versions, or facts that change over time. Do NOT use web search for general knowledge, explanations, coding help, math, opinions, or creative writing. For specific historical facts requiring names, dates, event chronology, or verifiable records, use search. Most questions do NOT need a web search.\n' +
           '(B) To fetch a specific public page by URL, include:\n' +
           '```tool\n{"tool":"web_search","args":{"url":"https://example.com"},"requiresConfirmation":false}\n```\n' +
           'Prefer the query mode (A) when you need information rather than a specific page.'
