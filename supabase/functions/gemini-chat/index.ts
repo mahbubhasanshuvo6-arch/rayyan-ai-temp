@@ -3342,8 +3342,40 @@ Deno.serve(async (req: Request) => {
           if (!s.tool_web_search_enabled) {
             toolResult = { ok: false, result: "Web research tool is disabled." };
           } else if (typeof toolReq.args.query === "string" && toolReq.args.query.trim()) {
-            // Tavily search mode: run a real web search, then re-call the
-            // model with the results so it can produce a cited answer.
+            // Enforce search intent server-side: a model tool call alone is
+            // not authorization to search. For ordinary creative/general
+            // requests, regenerate a plain answer with tools stripped.
+            if (!shouldSearchWeb(message)) {
+              const noSearchSystem = stripToolInstructions(effectiveSystem) +
+                "\n\nDo NOT browse or call tools for this request. Answer directly from general knowledge or creatively as requested. Never claim you searched or verified anything.";
+              const plainHistory = [...history, { role: "user", content: enrichedMessage }];
+              try {
+                let plain: ProviderResult;
+                if (result.provider === "gemini" && GEMINI_KEY) {
+                  plain = await callGemini(result.model, noSearchSystem, contents, s.temperature, s.max_tokens);
+                } else if (result.provider === "openrouter" && OPENROUTER_KEY) {
+                  plain = await callOpenRouter("openrouter/free", noSearchSystem, plainHistory, s.temperature, s.max_tokens);
+                } else if (GROQ_KEY) {
+                  plain = await callGroq(result.provider === "groq" ? result.model : s.model, noSearchSystem, plainHistory, s.temperature, s.max_tokens);
+                } else if (GEMINI_KEY) {
+                  plain = await callGemini(s.model, noSearchSystem, contents, s.temperature, s.max_tokens);
+                } else {
+                  throw new Error("No provider available for a no-search answer.");
+                }
+                if (isGarbageResponse(plain)) throw new Error("Provider returned no usable plain answer.");
+                const reply = stripToolBlock(plain.text);
+                void logUsage(supabase, plain.provider, plain.model, "chat", plain.pt, plain.ct, plain.total, "success", null, userId, ownerLabel);
+                return json({
+                  reply, provider: plain.provider, model: plain.model, web_search_performed: false,
+                  usage: { pt: plain.pt, ct: plain.ct, total: plain.total, cost: estimateCost(plain.model, plain.pt, plain.ct) },
+                  timing: { ttft_ms: Date.now() - reqStart, total_ms: Date.now() - reqStart, fallback: false },
+                });
+              } catch (e) {
+                console.warn("[chat] unnecessary web search suppressed; plain-answer retry failed:", e instanceof Error ? e.message : String(e));
+                return json({ error: "এই প্রশ্নে ওয়েব সার্চের প্রয়োজন নেই, কিন্তু সরাসরি উত্তর তৈরি করা যায়নি। আবার চেষ্টা করুন।", error_code: "no_search_retry_failed", retryable: true }, 503);
+              }
+            }
+            // Tavily search runs only after the deterministic intent gate allows it.
             const tav = await tavilySearch(String(toolReq.args.query));
             void logUsage(supabase, "tavily", "tavily-search", "web_search", 0, 0, 0, tav.ok ? "success" : "error", tav.error, userId, ownerLabel);
             if (!tav.ok) {
