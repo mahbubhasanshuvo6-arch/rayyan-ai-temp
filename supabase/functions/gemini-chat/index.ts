@@ -3634,7 +3634,6 @@ Deno.serve(async (req: Request) => {
             const url = String(toolReq.args.url ?? "");
             if (!url) {
               toolResult = { ok: false, result: "web_search requires either a 'query' or a 'url' argument." };
-            } else {
             } else if (!shouldSearchWeb(message)) {
               toolResult = { ok: false, result: "Web fetch suppressed: this request does not require live research. Answer directly without browsing." };
             } else {
