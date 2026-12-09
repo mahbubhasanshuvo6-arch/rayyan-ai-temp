@@ -98,3 +98,29 @@ No database row was modified by this recheck. Do not manually delete or force-cl
 **Preview Documents Core validation: PASS.** The 10:45 cleanup run is now directly log-verified. All document rows are `ready`; no pending/processing/cleaning upload operations and no unresolved outbox entries were found.
 
 **Fault-injection validation remains PARTIAL.** Test 7 and Test 10 Storage-failure/concurrent-cleanup substeps remain NOT RUN for the safety and credential-access reasons recorded above. This report is not Production approval. Main, Production, and the old Supabase project were not touched.
+
+
+## Next-module handoff snapshot (2026-12-09)
+
+The Documents Core is complete for Preview validation. A follow-on read-only check identified the Agent module as the next highest-priority unfinished area.
+
+### Live Agent snapshot
+- Preview `agent-run` Edge Function: ACTIVE, deployed Version 3, `verify_jwt=false` (the handler must therefore validate the bearer JWT itself).
+- Agent tables exist: `agent_tasks`, `agent_steps`, `agent_events`, `agent_approvals`, `agent_memory`, `agent_quota_limits`, `agent_tool_calls`, and `agent_archive`.
+- RPCs exist: `agent_commit_memory`, `agent_consume_quota`, `agent_decide_approval`, and `check_quota`. The three agent RPCs inspected have `search_path=public`; they are SECURITY DEFINER, so their bodies, caller identity checks, and EXECUTE grants require focused review before further rollout.
+- Current persisted task counts: 17 tasks; 6 completed, 10 failed, 1 queued. There are 31 steps, 1 approval, 66 events, 1 memory row, and 0 tool-call rows.
+- Failed-task error grouping: 7 failures report `That address is not a public web page.`; 3 report `Could not create a plan: The plan was not valid JSON.`. These counts are historical persisted rows; they are not proof that the current deployed version still reproduces either failure.
+- Frontend Agent client files exist: `src/lib/agent.ts` and `src/lib/useAgent.ts`; backend implementation is `supabase/functions/agent-run/index.ts`.
+- The current Agent implementation includes web_search, read_url and calculate tools, per-run limits, retries, timeouts, approval support, and quota RPC calls. This needs an independent security and end-to-end audit; do not infer full autonomous readiness from table/function existence.
+
+### Next safe work order for Muse
+1. Read-only compare Preview branch Agent source, deployed Version 3 behavior, DB schema, RPC bodies/grants, and frontend request/response contracts.
+2. Reproduce the three invalid-plan JSON failures in a test-only account; add robust bounded JSON extraction/validation and tests without weakening schema validation.
+3. Investigate the seven URL validation failures using benign public test URLs; preserve DNS/IP SSRF protections and do not whitelist private/reserved addresses.
+4. Review `read_url` for DNS rebinding/redirect/IPv6 edge cases; do not weaken public-address checks. Add tests for loopback, private, link-local, IPv4-mapped IPv6, redirects, and public host resolution.
+5. Verify the handler's own JWT validation because deployed `verify_jwt=false`; confirm user identity comes only from verified JWT, never request body.
+6. Review SECURITY DEFINER RPC bodies and grants, quota atomicity, approval ownership/state transitions, task ownership, and concurrency/lease behavior.
+7. Run Preview-only tests with dedicated test accounts, then Typecheck/Build. Only after evidence and explicit user approval consider a Preview-only code commit/deploy. Never touch Main, Production, old project, secrets, or paid services.
+
+### Broader remaining project priorities (previously agreed)
+After Agent: Chat security/reliability (adult-link prevention F2; rate-limit/retry/fallback F1; factuality F3), then thread titles/continuation/streaming UI; then complete Researcher/Verifier, Memory/Reporter, and Builder workflows. Keep every stage Preview-only and distinguish Build PASS from Live Feature PASS.
