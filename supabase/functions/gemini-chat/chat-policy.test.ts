@@ -1,0 +1,32 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  fallbackOutputTokens,
+  isBlockedAdultHost,
+  shouldSearchWeb,
+} from "./chat-policy.ts";
+
+test("ordinary creative writing does not trigger web search", () => {
+  assert.equal(shouldSearchWeb("একটা রহস্যময় গ্রামের গল্প লিখে দাও"), false);
+  assert.equal(shouldSearchWeb("Write me a fictional story about Mars"), false);
+});
+
+test("explicit research and changing facts trigger web search", () => {
+  assert.equal(shouldSearchWeb("ইন্টারনেটে খুঁজে আজকের আবহাওয়া বলো"), true);
+  assert.equal(shouldSearchWeb("২০২৪ সালের নির্বাচনের ফলাফল কী ছিল?"), true);
+  assert.equal(shouldSearchWeb("Who founded the company and in which year?"), true);
+});
+
+test("adult domains and subdomains are blocked without broad substring false positives", () => {
+  assert.equal(isBlockedAdultHost("litesexstories.example"), true);
+  assert.equal(isBlockedAdultHost("www.pornhub.com"), true);
+  assert.equal(isBlockedAdultHost("my-xvideos.example"), true);
+  assert.equal(isBlockedAdultHost("sussex.ac.uk"), false);
+  assert.equal(isBlockedAdultHost("example.com"), false);
+});
+
+test("hard fallback keeps configured output budget; simple fallback stays capped", () => {
+  assert.equal(fallbackOutputTokens("hard", 2048), 2048);
+  assert.equal(fallbackOutputTokens("hard", 4096), 4096);
+  assert.equal(fallbackOutputTokens("simple", 2048), 512);
+});
