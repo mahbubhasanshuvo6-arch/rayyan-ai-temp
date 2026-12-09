@@ -48,6 +48,8 @@ jobs:
 
       - name: Agent completion regression tests
         run: node --experimental-strip-types --test supabase/functions/agent-run/completion.test.ts
+      - name: Agent plan JSON extraction tests
+        run: node --experimental-strip-types --test supabase/functions/agent-run/plan.test.ts
 
       - name: Documents unit tests
         run: node --experimental-strip-types --test supabase/functions/process-document/documents.test.ts
