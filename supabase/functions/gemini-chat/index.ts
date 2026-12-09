@@ -47,7 +47,7 @@
 // Knowledge Base upgrade: shared + private search, document chunks, Groq injection.
 
 import { createClient } from "npm:@supabase/supabase-js@2.57.4";
-import { fallbackOutputTokens, isBlockedAdultHost, shouldSearchWeb } from "./chat-policy.ts";
+import { fallbackOutputTokens, isBlockedAdultHost, parseRateLimitRetrySeconds, shouldSearchWeb } from "./chat-policy.ts";
 
 // Phase 1 (security): CORS is restricted to the app's own origins — the
 // same ALLOWED_ORIGINS list session-manager uses. CORS is never a
@@ -3407,27 +3407,32 @@ Deno.serve(async (req: Request) => {
                   plain = await callOpenRouter("openrouter/free", noSearchSystem, plainHistory, s.temperature, s.max_tokens);
                 } else if (GROQ_KEY) {
                   const firstPlainModel = result.provider === "groq" ? result.model : s.model;
+                  let firstFailure: Error & { status?: number };
                   try {
                     plain = await callGroq(firstPlainModel, noSearchSystem, plainHistory, s.temperature, s.max_tokens);
                   } catch (firstError) {
-                    const firstErr = firstError as Error & { status?: number };
-                    const delay = parseRetryDelay(firstErr.message);
-                    if ((firstErr.status === 429 || /rate limit/i.test(firstErr.message)) && delay > 0 && delay <= 10) {
+                    firstFailure = firstError as Error & { status?: number };
+                    if (firstFailure.status !== 429 && !/rate limit/i.test(firstFailure.message)) throw firstFailure;
+                    const delay = parseRateLimitRetrySeconds(firstFailure.message);
+                    if (delay > 0) {
                       await sleep(delay * 1000);
                       try {
                         plain = await callGroq(firstPlainModel, noSearchSystem, plainHistory, s.temperature, s.max_tokens);
                       } catch (retryError) {
-                        const retryErr = retryError as Error & { status?: number };
-                        const alternateModel = firstPlainModel === FAST_TEXT_MODEL ? s.model : (s.fallback_model || FAST_TEXT_MODEL);
-                        if ((retryErr.status === 429 || /rate limit/i.test(retryErr.message)) && alternateModel !== firstPlainModel) {
-                          fallbackAttempted = true;
-                          plain = await callGroq(alternateModel, noSearchSystem, plainHistory, s.temperature, fallbackOutputTokens(classifyComplexity(message), s.max_tokens));
-                        } else {
-                          throw retryErr;
-                        }
+                        firstFailure = retryError as Error & { status?: number };
                       }
-                    } else {
-                      throw firstErr;
+                    }
+                    // If the short retry also fails, or the wait is too long,
+                    // use the alternate configured Groq model instead.
+                    const alternateModel = firstPlainModel === FAST_TEXT_MODEL ? (s.fallback_model || s.model) : (s.fallback_model || FAST_TEXT_MODEL);
+                    if (alternateModel === firstPlainModel) throw firstFailure;
+                    fallbackAttempted = true;
+                    try {
+                      plain = await callGroq(alternateModel, noSearchSystem, plainHistory, s.temperature, fallbackOutputTokens(classifyComplexity(message), s.max_tokens));
+                    } catch (alternateError) {
+                      const alternateFailure = alternateError as Error & { status?: number };
+                      if (!OPENROUTER_KEY) throw alternateFailure;
+                      plain = await callOpenRouter("openrouter/free", noSearchSystem, plainHistory, s.temperature, s.max_tokens);
                     }
                   }
                 } else if (GEMINI_KEY) {
