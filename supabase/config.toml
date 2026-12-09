@@ -5,7 +5,7 @@ verify_jwt = false
 verify_jwt = false
 
 [functions.process-document]
-verify_jwt = false
+verify_jwt = true
 
 [functions.agent-run]
 verify_jwt = true
