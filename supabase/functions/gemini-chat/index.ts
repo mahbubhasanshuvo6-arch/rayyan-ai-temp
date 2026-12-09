@@ -3115,7 +3115,7 @@ Deno.serve(async (req: Request) => {
               await sleep(delay * 1000);
               try {
                 result = await callGroq(
-                  groqModel, groqSystemPrompt, [...history, { role: "user", content: enrichedMessage }],
+                  groqModel, groqRequestSystem, [...history, { role: "user", content: enrichedMessage }],
                   s.temperature, s.max_tokens
                 );
                 if (isGarbageResponse(result)) {
