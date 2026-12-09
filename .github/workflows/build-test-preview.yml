@@ -46,7 +46,7 @@ jobs:
       - name: Typecheck
         run: npm run typecheck
 
-      - name: Chat policy regression tests
+      - name: Chat policy and retry regression tests
         run: node --experimental-strip-types --test supabase/functions/gemini-chat/chat-policy.test.ts
 
       - name: Agent completion regression tests
