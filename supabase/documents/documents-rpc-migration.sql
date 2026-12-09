@@ -455,6 +455,7 @@ BEGIN
   SET document_id = d.id, status = 'committed', updated_at = now()
   FROM public.documents d
   WHERE u.storage_path = d.storage_path
+    AND u.user_id = d.user_id
     AND u.status IN ('pending', 'processing', 'cleaning');
 
   RETURN QUERY
@@ -503,7 +504,9 @@ BEGIN
       resolution_note = 'retained: storage path is still referenced by a document'
   WHERE o.resolved_at IS NULL
     AND EXISTS (
-      SELECT 1 FROM public.documents d WHERE d.storage_path = o.storage_path
+      SELECT 1 FROM public.documents d
+      WHERE d.storage_path = o.storage_path
+        AND (o.user_id IS NULL OR d.user_id = o.user_id)
     );
 
   RETURN QUERY
@@ -513,7 +516,9 @@ BEGIN
     WHERE o.resolved_at IS NULL
       AND (o.claimed_at IS NULL OR o.claimed_at < p_stale_before)
       AND NOT EXISTS (
-        SELECT 1 FROM public.documents d WHERE d.storage_path = o.storage_path
+        SELECT 1 FROM public.documents d
+        WHERE d.storage_path = o.storage_path
+          AND (o.user_id IS NULL OR d.user_id = o.user_id)
       )
     ORDER BY o.created_at ASC
     LIMIT LEAST(GREATEST(COALESCE(p_limit, 25), 1), 100)
