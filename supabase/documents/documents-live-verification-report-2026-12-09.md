@@ -63,3 +63,38 @@ A later read-only recheck found a newer test-state snapshot than the earlier pos
 - The deployed cleanup claim RPC explicitly selects stale `pending`, `processing`, or `cleaning` operations older than the supplied cutoff, while excluding paths still referenced by a document. The next */15 cron tick after the recheck is expected at 04:45 UTC. Its result must be checked before calling this final test operation cleaned.
 
 No database row was modified by this recheck. Do not manually delete or force-clean this row without verifying its test storage object and confirming the next scheduled cleanup result.
+
+
+## Final audit addendum (2026-12-09 10:52 Bangladesh time / 04:52 UTC)
+
+### Latest live Preview snapshot
+- Supabase project `yykeusyzjmdguimyztkj`: `ACTIVE_HEALTHY`.
+- Documents: 10 total; all 10 are `ready`.
+- Document chunks: 5,507.
+- Upload operations: 15 `committed`, 6 `cleaned`; 0 `pending`, 0 `processing`, 0 `cleaning`.
+- Storage orphan outbox: 5 total, 0 unresolved.
+- Test operation `a461b9e9-03d5-4095-aaf1-e5d1429bca9f`: status `cleaned`. The corresponding test path had no Storage object (Storage API/RLS prevented creation), so the removal call was a no-op; this does not prove deletion of a real object.
+- Referenced document D4 remains `ready`, with 3 chunks and chunk_count 3, as reported by the test operator.
+
+### 10:45 Bangladesh-time Cron — direct log verification
+- Direct log evidence at 04:45:05 UTC (Cleanup Function Version 2): HTTP 200.
+- Function summary: `processed: 1`, `cleanedUploads: 1`, `cleanedOrphans: 0`, `deferred: 0`, `errors: 0`.
+- This confirms the stale test operation was claimed and cleaned by the scheduled run. No manual DB or Storage mutation was performed.
+
+### Live access-control checks
+- Bucket `user-documents`: private; 5,242,880-byte limit; allowed MIME types `application/pdf` and `text/plain`.
+- No client-facing Storage object policies were found in the inspected policy set; Edge Functions use server-side service-role access.
+- `documents`: RLS enabled; authenticated has SELECT only; service_role has server-side CRUD. Owner policy constrains rows by `auth.uid() = user_id`.
+- `document_chunks`: RLS enabled; authenticated has SELECT only under owner policy; service_role has server-side CRUD.
+- `upload_operations` and `storage_orphan_outbox`: no anon/authenticated table grants found; service_role only.
+- Six relevant RPCs were present: `claim_document_for_delete`, `claim_stale_upload_operations`, `claim_storage_orphan_outbox`, `finalize_document_delete`, `insert_document_with_chunks`, and `reprocess_document`. Their EXECUTE grants were limited to `postgres` and `service_role`; no PUBLIC, anon, or authenticated EXECUTE grant was present. The three inspected document write/reprocess/claim RPCs were SECURITY INVOKER with `search_path=public`.
+
+### Current Supabase Advisor findings
+- Critical findings: 0; security, performance, and health checks completed.
+- Warnings remain: leaked-password protection disabled (Auth setting); 22 RLS init-plan performance warnings across the project (including the Documents policies); and one multiple-permissive-policy performance warning on `system_settings`.
+- These are recorded as warnings, not silently marked fixed. The project-wide policy optimization and Auth setting change are outside this Documents-only validation and were not changed.
+
+### Final status
+**Preview Documents Core validation: PASS.** The 10:45 cleanup run is now directly log-verified. All document rows are `ready`; no pending/processing/cleaning upload operations and no unresolved outbox entries were found.
+
+**Fault-injection validation remains PARTIAL.** Test 7 and Test 10 Storage-failure/concurrent-cleanup substeps remain NOT RUN for the safety and credential-access reasons recorded above. This report is not Production approval. Main, Production, and the old Supabase project were not touched.
