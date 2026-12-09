@@ -35,12 +35,12 @@ export function fallbackOutputTokens(route: "simple" | "hard", configuredMax: nu
 
 /** Parse short provider retry windows; long waits are intentionally skipped. */
 export function parseRateLimitRetrySeconds(message: string): number {
-  const minute = (message ?? "").match(/try again in (\\d+)m([\\d.]+)s/i);
+  const minute = (message ?? "").match(/try again in (\d+)m([\d.]+)s/i);
   if (minute) {
     const value = Number(minute[1]) * 60 + Number(minute[2]);
     return Number.isFinite(value) && value > 0 && value <= 10 ? Math.ceil(value) : 0;
   }
-  const seconds = (message ?? "").match(/try again in ([\\d.]+)s/i);
+  const seconds = (message ?? "").match(/try again in ([\d.]+)s/i);
   if (!seconds) return 0;
   const value = Number(seconds[1]);
   return Number.isFinite(value) && value > 0 && value <= 10 ? Math.ceil(value) : 0;
