@@ -1102,10 +1102,9 @@ async function* streamGemini(
 // streaming (the reply arrives whole instead of incrementally); a false
 // negative is answered from training data under the usual honesty rules.
 function needsLiveInfo(message: string): boolean {
-  const m = (message ?? "").toLowerCase();
-  const bn = /(আজ|আজকে|আজকের|এখন|এখনকার|সাম্প্রতিক|সর্বশেষ|খবর|সংবাদ|লাইভ|বর্তমান|এই মুহূর্তে|এই সপ্তাহে|এই মাসে|গতকাল|আপডেট|হালনাগাদ|আবহাওয়া|২০২৬)/;
-  const en = /\b(today|latest|current|recent|news|breaking|live|update|this week|this month|2026)\b/;
-  return bn.test(m) || en.test(m);
+  // Share the deterministic search-intent classifier so historical
+  // verification questions do not enter a stream path that strips tools.
+  return shouldSearchWeb(message);
 }
 
 // Remove the tool-instruction block from a system prompt. Stream mode
