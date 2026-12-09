@@ -5,9 +5,15 @@
 // sentence before/after the JSON, or leaves a trailing comma. The old
 // parsePlan sliced from the first "{" to the last "}", which breaks when the
 // surrounding text contains braces and cannot recover from fences.
-// These helpers extract the first balanced JSON object and repair one common
+// These helpers extract the first valid JSON object and repair one common
 // LLM error (trailing commas) WITHOUT weakening schema validation: the
 // caller still JSON.parses the result and validates the plan shape strictly.
+//
+// Safety invariant: string contents are NEVER modified. Both the brace
+// matcher and the trailing-comma repair are string-aware (they track
+// double-quoted strings and backslash escapes), so a comma, "}" or "]"
+// inside a string value is always left untouched. No regex is used to
+// rewrite JSON.
 
 /** Remove Markdown code fences (```json / ```) from LLM output. */
 export function stripCodeFences(text: string): string {
@@ -16,21 +22,23 @@ export function stripCodeFences(text: string): string {
   return text.replace(/```(?:json)?[ \t]*\r?\n?/gi, "").replace(/```/g, "");
 }
 
+/** True for a plain JSON object (not null, not an array). */
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
 /**
- * Extract the first balanced JSON object from text.
- * Returns the JSON substring, or null when no balanced object exists.
- * Brace matching is string-aware, so "{" / "}" inside string values do not
- * disturb the depth count. Nested objects and arrays are handled.
+ * Return the balanced JSON object starting at `start`, or null when the
+ * braces never balance (truncated output). String-aware: "{" / "}" inside
+ * double-quoted string values (with backslash escapes) do not disturb the
+ * depth count. Nested objects and arrays are handled.
  */
-export function extractJsonObject(text: string): string | null {
-  const unfenced = stripCodeFences(text);
-  const start = unfenced.indexOf("{");
-  if (start < 0) return null;
+function extractBalancedObject(text: string, start: number): string | null {
   let depth = 0;
   let inString = false;
   let escaped = false;
-  for (let i = start; i < unfenced.length; i++) {
-    const ch = unfenced[i];
+  for (let i = start; i < text.length; i++) {
+    const ch = text[i];
     if (inString) {
       if (escaped) {
         escaped = false;
@@ -46,7 +54,7 @@ export function extractJsonObject(text: string): string | null {
         depth++;
       } else if (ch === "}") {
         depth--;
-        if (depth === 0) return unfenced.slice(start, i + 1);
+        if (depth === 0) return text.slice(start, i + 1);
       }
     }
   }
@@ -54,16 +62,86 @@ export function extractJsonObject(text: string): string | null {
 }
 
 /**
+ * Extract the first VALID JSON object from text.
+ * Returns the JSON substring, or null when no valid JSON object exists.
+ *
+ * Candidates are tried in order, one "{" at a time. A candidate is skipped
+ * when it is unbalanced (truncated) or when it does not parse as a JSON
+ * object. This handles:
+ * - prose with braces before the JSON ("See {note} below: {...}") — the
+ *   prose braces form a balanced but non-JSON candidate and are skipped;
+ * - a malformed object before the real one ("{not json} {...}") — the
+ *   malformed candidate fails to parse and the next candidate is tried.
+ * The first candidate that parses as a plain JSON object wins.
+ */
+export function extractJsonObject(text: string): string | null {
+  const unfenced = stripCodeFences(text);
+  let searchFrom = 0;
+  while (true) {
+    const start = unfenced.indexOf("{", searchFrom);
+    if (start < 0) return null;
+    const candidate = extractBalancedObject(unfenced, start);
+    if (candidate !== null) {
+      try {
+        if (isPlainObject(JSON.parse(candidate))) return candidate;
+      } catch {
+        // Not valid JSON — try the next candidate.
+      }
+    }
+    // Move past this "{" so the same brace is never retried.
+    searchFrom = start + 1;
+  }
+}
+
+/**
+ * Remove trailing commas from JSON structure, string-aware.
+ * A comma is removed ONLY when it sits outside any string and the next
+ * non-whitespace character is "}" or "]". Commas, "}" and "]" inside
+ * string values are copied through untouched. No regex is used.
+ */
+export function repairTrailingCommas(text: string): string {
+  let out = "";
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (inString) {
+      out += ch;
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+    } else if (ch === '"') {
+      inString = true;
+      out += ch;
+    } else if (ch === ",") {
+      // Look ahead past whitespace: a trailing comma is followed by } or ].
+      let j = i + 1;
+      while (j < text.length && (text[j] === " " || text[j] === "\t" || text[j] === "\n" || text[j] === "\r")) j++;
+      if (j < text.length && (text[j] === "}" || text[j] === "]")) {
+        continue; // Skip this trailing comma.
+      }
+      out += ch;
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
+
+/**
  * Parse JSON, repairing one common LLM error: a trailing comma before
- * "}" or "]". Throws SyntaxError when the text is not valid JSON even
- * after that single repair. The repair never changes values, keys, or
- * structure; it only removes a stray comma.
+ * "}" or "]". The repair is string-aware (see repairTrailingCommas), so
+ * string contents are never changed. Throws SyntaxError when the text is
+ * not valid JSON even after that single repair.
  */
 export function parseJsonLenient(text: string): unknown {
   try {
     return JSON.parse(text);
   } catch {
-    const repaired = text.replace(/,\s*([}\]])/g, "$1");
-    return JSON.parse(repaired);
+    return JSON.parse(repairTrailingCommas(text));
   }
 }
