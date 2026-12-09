@@ -2961,7 +2961,8 @@ Deno.serve(async (req: Request) => {
         const firstModel = fastFirst ? FAST_TEXT_MODEL : s.model;
         const firstMax = fastFirst ? FAST_MAX_TOKENS : s.max_tokens;
         const secondModel = fastFirst ? s.model : FAST_TEXT_MODEL;
-        const secondMax = fastFirst ? s.max_tokens : FAST_MAX_TOKENS;
+        // A hard question must retain its configured output budget on fallback.
+        const secondMax = fallbackOutputTokens(route, s.max_tokens);
         const textAttempts = firstModel === secondModel
           ? [{ model: firstModel, maxTokens: firstMax, fast: fastFirst }]
           : [
