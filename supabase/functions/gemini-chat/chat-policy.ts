@@ -2,7 +2,7 @@
 
 const LIVE_INFO_PATTERN = /(?:আজ|আজকে|আজকের|এখন|এখনকার|সাম্প্রতিক|সর্বশেষ|খবর|সংবাদ|লাইভ|বর্তমান|এই মুহূর্তে|এই সপ্তাহে|এই মাসে|গতকাল|আপডেট|হালনাগাদ|আবহাওয়া|দাম|মূল্য|২০২[৬৭])|\b(?:today|latest|current|recent|news|breaking|live|update|this week|this month|weather|price|202[67])\b/i;
 const EXPLICIT_RESEARCH_PATTERN = /(?:ওয়েবে খুঁজে|ইন্টারনেটে খুঁজে|সার্চ কর|সূত্র দাও|তথ্যসূত্র|যাচাই কর|ফ্যাক্ট.?চেক|গবেষণা কর|search (?:the )?web|look up|find sources|cite sources|fact.?check|research this)/i;
-const SPECIFIC_FACT_PATTERN = /(?:ইতিহাস|ঐতিহাসিক|কবে|কোন সালে|কত সালে|কে (?:প্রথম|প্রতিষ্ঠা|আবিষ্কার)|কারা (?:প্রতিষ্ঠা|আবিষ্কার)|জন্মসাল|মৃত্যুসাল|ঘটনার তারিখ|chronology|historical|history|what year|which year|who (?:founded|invented|discovered|was the first)|date of|when did)/i;
+const SPECIFIC_FACT_PATTERN = /(?:ইতিহাস|ঐতিহাসিক|কবে|কোন সালে|কত সালে|কে (?:প্রথম|প্রতিষ্ঠা|আবিষ্কার)|কারা (?:প্রতিষ্ঠা|আবিষ্কার)|জন্মসাল|মৃত্যুসাল|ঘটনার তারিখ|নির্বাচন(?:ের)?(?: ফলাফল)?|ফলাফল|মুক্তিযুদ্ধ|chronology|historical|history|what year|which year|who (?:founded|invented|discovered|was the first)|date of|when did)/i;
 const CREATIVE_PATTERN = /(?:গল্প লিখ|একটা গল্প|ছোট গল্প|কল্পকাহিনি|কবিতা লিখ|ছড়া লিখ|উপন্যাসের অংশ|write (?:me )?(?:a |an )?(?:story|poem|fiction)|creative writing|make up a story)/i;
 
 /** True only when live lookup is explicitly requested or materially needed. */
