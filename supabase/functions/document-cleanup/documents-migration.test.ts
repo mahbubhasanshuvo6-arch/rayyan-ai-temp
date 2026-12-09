@@ -88,6 +88,6 @@ test("upload cleanup states and atomic commit guard are present", () => {
   assert.match(rpcMigration, /claim_stale_upload_operations/);
   assert.match(rpcMigration, /claim_storage_orphan_outbox/);
   assert.match(rpcMigration, /retained: storage path is still referenced by a document/);
-  assert.match(rpcMigration, /u\\.user_id = d\\.user_id/);
-  assert.match(rpcMigration, /o\\.user_id IS NULL OR d\\.user_id = o\\.user_id/);
+  assert.match(rpcMigration, /u\.user_id = d\.user_id/);
+  assert.match(rpcMigration, /o\.user_id IS NULL OR d\.user_id = o\.user_id/);
 });
