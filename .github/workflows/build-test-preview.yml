@@ -54,7 +54,7 @@ jobs:
         run: node --experimental-strip-types --test supabase/functions/agent-run/ssrf.test.ts
 
       - name: Documents unit tests
-            run: node --experimental-strip-types --test supabase/functions/process-document/documents.test.ts
+    run: node --experimental-strip-types --test supabase/functions/process-document/documents.test.ts
 
       - name: Documents cleanup worker unit tests
         run: node --experimental-strip-types --test supabase/functions/document-cleanup/cleanup.test.ts
