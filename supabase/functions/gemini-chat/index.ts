@@ -3421,25 +3421,29 @@ Deno.serve(async (req: Request) => {
                     firstFailure = firstError as Error & { status?: number };
                     if (firstFailure.status !== 429 && !/rate limit/i.test(firstFailure.message)) throw firstFailure;
                     const delay = parseRateLimitRetrySeconds(firstFailure.message);
+                    let retrySucceeded = false;
                     if (delay > 0) {
                       await sleep(delay * 1000);
                       try {
                         plain = await callGroq(firstPlainModel, noSearchSystem, plainHistory, s.temperature, s.max_tokens);
+                        retrySucceeded = true;
                       } catch (retryError) {
                         firstFailure = retryError as Error & { status?: number };
                       }
                     }
                     // If the short retry also fails, or the wait is too long,
                     // use the alternate configured Groq model instead.
-                    const alternateModel = firstPlainModel === FAST_TEXT_MODEL ? (s.fallback_model || s.model) : (s.fallback_model || FAST_TEXT_MODEL);
-                    if (alternateModel === firstPlainModel) throw firstFailure;
-                    fallbackAttempted = true;
-                    try {
-                      plain = await callGroq(alternateModel, noSearchSystem, plainHistory, s.temperature, fallbackOutputTokens(classifyComplexity(message), s.max_tokens));
-                    } catch (alternateError) {
-                      const alternateFailure = alternateError as Error & { status?: number };
-                      if (!OPENROUTER_KEY) throw alternateFailure;
-                      plain = await callOpenRouter("openrouter/free", noSearchSystem, plainHistory, s.temperature, s.max_tokens);
+                    if (!retrySucceeded) {
+                      const alternateModel = firstPlainModel === FAST_TEXT_MODEL ? (s.fallback_model || s.model) : (s.fallback_model || FAST_TEXT_MODEL);
+                      if (alternateModel === firstPlainModel) throw firstFailure;
+                      fallbackAttempted = true;
+                      try {
+                        plain = await callGroq(alternateModel, noSearchSystem, plainHistory, s.temperature, fallbackOutputTokens(classifyComplexity(message), s.max_tokens));
+                      } catch (alternateError) {
+                        const alternateFailure = alternateError as Error & { status?: number };
+                        if (!OPENROUTER_KEY) throw alternateFailure;
+                        plain = await callOpenRouter("openrouter/free", noSearchSystem, plainHistory, s.temperature, s.max_tokens);
+                      }
                     }
                   }
                 } else if (GEMINI_KEY) {
