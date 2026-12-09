@@ -1857,7 +1857,6 @@ function isBlockedTavilyResult(r: TavilyResult): boolean {
     }
   })();
   if (isBlockedAdultHost(host)) return true;
-  if (ADULT_DOMAIN_BLOCKLIST.some((d) => host.includes(d))) return true;
   const haystack = `${r.title}\n${r.url}\n${r.content}`;
   return ADULT_CONTENT_PATTERN.test(haystack);
 }
@@ -1967,6 +1966,7 @@ ANSWER QUALITY AND FACTUAL ACCURACY (permanent rules):
 5. For Bangladesh-specific questions, prioritize reliable Bangladesh-specific sources (government publications, recognized universities, peer-reviewed research, authoritative organizations).
 6. Prefer primary sources over secondary reporting. Prefer government publications, peer-reviewed research, recognized universities, and authoritative organizations.
 7. For questions about current events or changing information, use current sources and note publication dates. Do not present outdated information as current.
+- For specific historical questions involving people, dates, event sequences, election results, or institutional records, verify with reliable sources before stating exact facts. If no source is available, clearly say the detail is unverified instead of guessing.
 8. Never fabricate URLs, citations, or source titles. Only cite sources you actually have or that were provided in context.
 9. When browsing or web search is unavailable, do not pretend that information was verified online. Clearly state that the answer is from your training data, not a live source.
 10. Correct false premises politely and explain the correction with evidence.
