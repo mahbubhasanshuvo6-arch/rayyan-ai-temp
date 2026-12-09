@@ -61,6 +61,23 @@ test("all six RPCs revoke client execution and retain service_role execution", (
   }
 });
 
+test("RPC migration has no executable statements after COMMIT", () => {
+  const commitAt = rpcMigration.lastIndexOf("\nCOMMIT;");
+  assert.ok(commitAt > 0, "COMMIT should exist");
+  const tail = rpcMigration.slice(commitAt + "\nCOMMIT;".length);
+  assert.ok(
+    tail.split("\n").every((line) => !line.trim() || line.trimStart().startsWith("--")),
+    "only comments and whitespace may follow COMMIT",
+  );
+});
+
+test("upload operation stale index covers every reclaimable state", () => {
+  assert.match(
+    rpcMigration,
+    /ON public\.upload_operations \(updated_at\)\s+WHERE status IN \('pending', 'processing', 'cleaning'\)/,
+  );
+});
+
 test("upload cleanup states and atomic commit guard are present", () => {
   assert.match(rpcMigration, /'pending', 'processing', 'cleaning', 'committed', 'cleaned', 'blocked'/);
   assert.equal(
