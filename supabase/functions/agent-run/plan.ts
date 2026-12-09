@@ -65,13 +65,18 @@ function extractBalancedObject(text: string, start: number): string | null {
  * Extract the first VALID JSON object from text.
  * Returns the JSON substring, or null when no valid JSON object exists.
  *
- * Candidates are tried in order, one "{" at a time. A candidate is skipped
- * when it is unbalanced (truncated) or when it does not parse as a JSON
- * object. This handles:
+ * Candidates are tried in order, one "{" at a time. A candidate is accepted
+ * when it parses as a plain JSON object, either strictly or after the
+ * trailing-comma repair (see repairTrailingCommas). When the repair is
+ * applied, the REPAIRED string is returned, so the caller can parse it
+ * strictly. This handles:
  * - prose with braces before the JSON ("See {note} below: {...}") — the
  *   prose braces form a balanced but non-JSON candidate and are skipped;
  * - a malformed object before the real one ("{not json} {...}") — the
- *   malformed candidate fails to parse and the next candidate is tried.
+ *   malformed candidate fails to parse and the next candidate is tried;
+ * - a trailing comma in the top-level plan object — the outer candidate is
+ *   repaired and returned, instead of being skipped (which used to let an
+ *   inner step fragment win, or return null when no inner object parsed).
  * The first candidate that parses as a plain JSON object wins.
  */
 export function extractJsonObject(text: string): string | null {
@@ -85,7 +90,16 @@ export function extractJsonObject(text: string): string | null {
       try {
         if (isPlainObject(JSON.parse(candidate))) return candidate;
       } catch {
-        // Not valid JSON — try the next candidate.
+        // Not valid JSON as-is — try the trailing-comma repair before
+        // giving up on this candidate. Without this, a trailing-comma
+        // plan is skipped here and the repair in parseJsonLenient is
+        // never reached for the top-level object.
+        try {
+          const repaired = repairTrailingCommas(candidate);
+          if (isPlainObject(JSON.parse(repaired))) return repaired;
+        } catch {
+          // Still not valid JSON — try the next candidate.
+        }
       }
     }
     // Move past this "{" so the same brace is never retried.
@@ -144,4 +158,28 @@ export function parseJsonLenient(text: string): unknown {
   } catch {
     return JSON.parse(repairTrailingCommas(text));
   }
+}
+
+/**
+ * Safe diagnostic metadata for a planner LLM output.
+ * Returns ONLY counts and boolean flags — never the output text itself.
+ * Used when planning fails, so a future failure can be told apart
+ * (refusal with no JSON vs. malformed JSON vs. truncated output)
+ * without storing or logging the raw model response.
+ */
+export interface PlanDiagnostics {
+  /** Character length of the raw output. */
+  length: number;
+  /** Whether the output contains any "{" (i.e. any JSON-like content). */
+  hasBrace: boolean;
+  /** Whether the output mentions a "steps" key. */
+  hasSteps: boolean;
+}
+
+export function planDiagnostics(text: string): PlanDiagnostics {
+  return {
+    length: text.length,
+    hasBrace: text.includes("{"),
+    hasSteps: text.includes("steps"),
+  };
 }
