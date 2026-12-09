@@ -3369,7 +3369,14 @@ Deno.serve(async (req: Request) => {
       let toolReq = extractToolRequest(result.text);
       // Server-enforced research: historical/current/explicit research requests
       // must not depend on the model choosing to emit a tool call.
-      if (!toolReq && shouldSearchWeb(message) && s.tool_web_search_enabled) {
+      if (!toolReq && shouldSearchWeb(message)) {
+        if (!s.tool_web_search_enabled) {
+          return json({
+            error: "এই প্রশ্নের নির্ভুল উত্তর দিতে ওয়েব গবেষণা দরকার, কিন্তু Research tool বর্তমানে বন্ধ। যাচাই ছাড়া তারিখ বা তথ্য অনুমান করে বলছি না।",
+            error_code: "research_tool_disabled",
+            web_search_performed: false,
+          }, 503);
+        }
         toolReq = { tool: "web_search", args: { query: message }, requiresConfirmation: false };
       }
       if (toolReq) {
@@ -3459,15 +3466,15 @@ Deno.serve(async (req: Request) => {
             const tav = await tavilySearch(String(toolReq.args.query));
             void logUsage(supabase, "tavily", "tavily-search", "web_search", 0, 0, 0, tav.ok ? "success" : "error", tav.error, userId, ownerLabel);
             if (!tav.ok) {
-              // Surface the Bengali error to the user as a normal reply.
-              void logUsage(supabase, result.provider, result.model, "chat", result.pt, result.ct, result.total, "success", null, userId, ownerLabel);
+              // Fail closed for research-required requests: never substitute
+              // unsupported model recall for a failed live lookup.
+              void logUsage(supabase, "tavily", "tavily-search", "web_search", 0, 0, 0, "error", tav.error, userId, ownerLabel);
               return json({
-                reply: `ওয়েব সার্চ সম্পন্ন করা যায়নি। ${tav.error ?? "অজানা ত্রুটি।"} নিজের জ্ঞানের ভিত্তিতে উত্তর দিচ্ছি তবে এটি লাইভ তথ্য দিয়ে যাচাই করা হয়নি।\n\nপ্রশ্নটি সম্পর্কে আমার জ্ঞান অনুযায়ী সাধারণ উত্তর দিচ্ছি — তবে সাম্প্রতিক বা নির্দিষ্ট তথ্যের জন্য অনুগ্রহ করে নির্ভরযোগ্য উৎস যাচাই করুন।`,
-                provider: result.provider,
-                model: result.model,
+                error: `ওয়েব গবেষণা সম্পন্ন করা যায়নি। যাচাইযোগ্য উৎস না পাওয়ায় অনুমানভিত্তিক উত্তর দিচ্ছি না। ${tav.error ?? "কিছুক্ষণ পরে আবার চেষ্টা করুন।"}`,
+                error_code: "research_unavailable",
                 web_search_failed: true,
-                usage: { pt: result.pt, ct: result.ct, total: result.total, cost: estimateCost(result.model, result.pt, result.ct) },
-              });
+                web_search_performed: false,
+              }, 503);
             }
             // Build a follow-up turn: the model's tool request + the search
             // results, asking it to answer with citations.
