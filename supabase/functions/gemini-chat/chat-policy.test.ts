@@ -1,7 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  fallbackOutputTokens,\n  parseRateLimitRetrySeconds,
+  fallbackOutputTokens,
+  parseRateLimitRetrySeconds,
   isBlockedAdultHost,
   shouldSearchWeb,
 } from "./chat-policy.ts";
