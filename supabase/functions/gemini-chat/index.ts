@@ -2787,10 +2787,18 @@ Deno.serve(async (req: Request) => {
       const groqSystemPrompt = s.system_prompt
         + ACCURACY_INSTRUCTIONS
         + (s.cybersec_enabled ? "\n\n" + CYBERSEC_INSTRUCTIONS.slice(0, 800) : "")
+        + "\n\nCURRENT DATE: " + todayIso + " (Asia/Dhaka). Use this date for current-information context."
         + (memoryEntries.length > 0
-          ? "\n\nPersistent memory about this user (use as context):\n" + memoryEntries.map((m: string) => `- ${m}`).join("\n")
+          ? "\n\nPersistent memory about this user (use as context):\n" + memoryEntries.map((m: string) => "- " + m).join("\n")
           : "")
         + (knowledgeSnippet ?? "");
+      const groqToolInstructions = toolInstructions.length
+        ? "\n\nAvailable tools (use by emitting ONLY the tool block as your reply):\n" + toolInstructions.join("\n\n")
+        : "";
+      const isSecurityRequest = /cyber|security|vulnerab|penetration|exploit|হ্যাক|সাইবার|নিরাপত্তা|দুর্বলতা/i.test(message);
+      // Normal Groq chat uses the compact prompt; security requests retain
+      // the complete authorization and defensive-testing instructions.
+      const groqRequestSystem = isSecurityRequest ? effectiveSystem : groqSystemPrompt + groqToolInstructions;
 
       // 1) Try primary provider (selected by s.provider).
       let result: ProviderResult;
@@ -2973,7 +2981,7 @@ Deno.serve(async (req: Request) => {
           const att = textAttempts[gi];
           try {
             const r = await callGroq(
-              att.model, effectiveSystem,
+              att.model, groqRequestSystem,
               [...history, { role: "user", content: enrichedMessage }],
               s.temperature, att.maxTokens, undefined, att.fast
             );
@@ -3088,7 +3096,7 @@ Deno.serve(async (req: Request) => {
           const groqModel = groqModelsToTry[gi];
           try {
             result = await callGroq(
-              groqModel, groqSystemPrompt, [...history, { role: "user", content: enrichedMessage }],
+              groqModel, groqRequestSystem, [...history, { role: "user", content: enrichedMessage }],
               s.temperature, s.max_tokens
             );
             if (isGarbageResponse(result)) {
