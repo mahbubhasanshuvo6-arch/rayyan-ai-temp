@@ -2999,9 +2999,32 @@ Deno.serve(async (req: Request) => {
             primaryErr = { status: err.status ?? 0, message: err.message };
             result = null as unknown as ProviderResult;
             if (gi > 0) fallbackAttempted = true;
+            // Retry a short Groq per-minute 429 once after its advertised delay.
+            // Long daily/TPD waits are skipped; the next model/provider fallback
+            // is safer than holding the request open for minutes.
+            const retryDelay = parseRetryDelay(err.message);
+            if ((err.status === 429 || /rate limit/i.test(err.message)) && retryDelay > 0 && retryDelay <= 10) {
+              await sleep(retryDelay * 1000);
+              try {
+                const retried = await callGroq(
+                  att.model, groqRequestSystem,
+                  [...history, { role: "user", content: enrichedMessage }],
+                  s.temperature, att.maxTokens, undefined, att.fast
+                );
+                if (!isGarbageResponse(retried)) {
+                  result = retried;
+                  if (gi > 0) fallbackAttempted = true;
+                  break;
+                }
+                primaryErr = { status: 502, message: `Groq model ${att.model} returned empty after rate-limit retry.` };
+              } catch (retryError) {
+                const retryErr = retryError as Error & { status?: number };
+                primaryErr = { status: retryErr.status ?? 0, message: retryErr.message };
+              }
+            }
             // Only try the second model for retryable errors; a 400/401/404
             // (bad model, bad key) would fail the same way on the other model.
-            if (!isRetryable(err.status ?? 0, err.message)) break;
+            if (!isRetryable(primaryErr.status, primaryErr.message)) break;
           }
         }
       } else if (primaryProvider === "groq" && !GROQ_KEY) {
