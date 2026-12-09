@@ -49,3 +49,17 @@ This report is a Preview verification record. It is **not** approval to deploy t
 **Complete fault-injection validation: PARTIAL — NOT ALL SCENARIOS RUN.**
 
 Do not label the feature as fully fault-recovery-verified or Production-ready until the outstanding safe test scenarios are addressed or formally accepted as residual limitations.
+
+
+## Post-report live recheck (2026-12-09 04:37 UTC)
+
+A later read-only recheck found a newer test-state snapshot than the earlier post-Cron snapshot above:
+- Documents: 10 total; 0 with status other than `ready`.
+- Document chunks: 5,507 (includes the large 5 MB TXT boundary test).
+- Unresolved orphan outbox rows: 0.
+- Pending upload operations: 0.
+- One test-only `processing` operation remains: ID `a461b9e9-03d5-4095-aaf1-e5d1429bca9f`, path under test owner `7f8f859c-7689-4a21-96a8-ddb50d320784/tmp/t10-fresh-op.txt`, created/updated at 04:21:38 UTC. At the recheck it was 16m 15s old.
+- The latest observed cleanup Version 2 request was HTTP 200 at 04:30:09 UTC. This occurred before the operation crossed the 15-minute stale threshold, so it does not prove that this specific operation was cleaned.
+- The deployed cleanup claim RPC explicitly selects stale `pending`, `processing`, or `cleaning` operations older than the supplied cutoff, while excluding paths still referenced by a document. The next */15 cron tick after the recheck is expected at 04:45 UTC. Its result must be checked before calling this final test operation cleaned.
+
+No database row was modified by this recheck. Do not manually delete or force-clean this row without verifying its test storage object and confirming the next scheduled cleanup result.
