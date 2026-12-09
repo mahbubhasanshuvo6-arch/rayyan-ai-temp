@@ -427,7 +427,7 @@ function classifyComplexity(message: string): "simple" | "hard" {
   if (m.length > 600) return "hard";
   if (/```/.test(m)) return "hard";
   const hardRe = /(বিশ্লেষণ|বিস্তারিত|গভীর|ডিবাগ|ব্যাখ্যা|ধাপে ধাপে|তুলনা|গবেষণা|রচনা|কোড|প্রোগ্রাম|debug|analy[sz]e|analysis|detailed|in detail|step.by.step|compare|research|essay|write (a |the )?code|program)/i;
-  if (hardRe.test(m)) return "hard";
+  if (hardRe.test(m) || shouldSearchWeb(m)) return "hard";
   return "simple";
 }
 
@@ -1727,6 +1727,13 @@ async function assertResolvesToPublicAddress(hostname: string): Promise<void> {
 }
 
 async function fetchUrlText(url: string, maxSize = 20000): Promise<{ ok: boolean; text: string; status: number; finalUrl: string }> {
+  let parsedUrl: URL;
+  try { parsedUrl = new URL(url); } catch {
+    return { ok: false, text: "Blocked: invalid URL.", status: 0, finalUrl: url };
+  }
+  if (isBlockedAdultHost(parsedUrl.hostname)) {
+    return { ok: false, text: "Blocked: adult-content domains are not permitted.", status: 0, finalUrl: url };
+  }
   if (!isPublicUrl(url)) {
     return { ok: false, text: "Blocked: URL is not public or is a private/local address.", status: 0, finalUrl: url };
   }
@@ -3359,7 +3366,12 @@ Deno.serve(async (req: Request) => {
       result.total = totalTotal;
 
       // 3) Inspect the reply for a tool request.
-      const toolReq = extractToolRequest(result.text);
+      let toolReq = extractToolRequest(result.text);
+      // Server-enforced research: historical/current/explicit research requests
+      // must not depend on the model choosing to emit a tool call.
+      if (!toolReq && shouldSearchWeb(message) && s.tool_web_search_enabled) {
+        toolReq = { tool: "web_search", args: { query: message }, requiresConfirmation: false };
+      }
       if (toolReq) {
         // Confirmation gate for tools that need it (none in this phase, but
         // the path is wired for future destructive tools).
@@ -3394,7 +3406,30 @@ Deno.serve(async (req: Request) => {
                 } else if (result.provider === "openrouter" && OPENROUTER_KEY) {
                   plain = await callOpenRouter("openrouter/free", noSearchSystem, plainHistory, s.temperature, s.max_tokens);
                 } else if (GROQ_KEY) {
-                  plain = await callGroq(result.provider === "groq" ? result.model : s.model, noSearchSystem, plainHistory, s.temperature, s.max_tokens);
+                  const firstPlainModel = result.provider === "groq" ? result.model : s.model;
+                  try {
+                    plain = await callGroq(firstPlainModel, noSearchSystem, plainHistory, s.temperature, s.max_tokens);
+                  } catch (firstError) {
+                    const firstErr = firstError as Error & { status?: number };
+                    const delay = parseRetryDelay(firstErr.message);
+                    if ((firstErr.status === 429 || /rate limit/i.test(firstErr.message)) && delay > 0 && delay <= 10) {
+                      await sleep(delay * 1000);
+                      try {
+                        plain = await callGroq(firstPlainModel, noSearchSystem, plainHistory, s.temperature, s.max_tokens);
+                      } catch (retryError) {
+                        const retryErr = retryError as Error & { status?: number };
+                        const alternateModel = firstPlainModel === FAST_TEXT_MODEL ? s.model : (s.fallback_model || FAST_TEXT_MODEL);
+                        if ((retryErr.status === 429 || /rate limit/i.test(retryErr.message)) && alternateModel !== firstPlainModel) {
+                          fallbackAttempted = true;
+                          plain = await callGroq(alternateModel, noSearchSystem, plainHistory, s.temperature, fallbackOutputTokens(classifyComplexity(message), s.max_tokens));
+                        } else {
+                          throw retryErr;
+                        }
+                      }
+                    } else {
+                      throw firstErr;
+                    }
+                  }
                 } else if (GEMINI_KEY) {
                   plain = await callGemini(s.model, noSearchSystem, contents, s.temperature, s.max_tokens);
                 } else {
@@ -3408,7 +3443,7 @@ Deno.serve(async (req: Request) => {
                   reply: factualCheck.text, provider: plain.provider, model: plain.model, web_search_performed: false,
                   factuality_corrected: factualCheck.corrected,
                   usage: { pt: plain.pt, ct: plain.ct, total: plain.total, cost: estimateCost(plain.model, plain.pt, plain.ct) },
-                  timing: { ttft_ms: Date.now() - reqStart, total_ms: Date.now() - reqStart, fallback: false },
+                  timing: { ttft_ms: Date.now() - reqStart, total_ms: Date.now() - reqStart, fallback: fallbackAttempted },
                 });
               } catch (e) {
                 console.warn("[chat] unnecessary web search suppressed; plain-answer retry failed:", e instanceof Error ? e.message : String(e));
