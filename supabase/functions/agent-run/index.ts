@@ -1,7 +1,8 @@
 // agent-run: plan-time tool validation removed; input validated at execution.
 import { createClient, type SupabaseClient } from "npm:@supabase/supabase-js@2";
 import { taskOutcome } from "./completion.ts";
-import { extractJsonObject, parseJsonLenient } from "./plan.ts";
+import { extractJsonObject, parseJsonLenient, planDiagnostics } from "./plan.ts";
+import { isPublicUrl, isPublicIPv4, isPublicIPv6 } from "./ssrf.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -111,49 +112,6 @@ function textField(input: Json, key: string, min: number, max: number): string {
     throw new AgentError(`"${key}" must be ${min} to ${max} characters.`, false);
   }
   return trimmed;
-}
-
-function isPublicUrl(raw: string): boolean {
-  let u: URL;
-  try {
-    u = new URL(raw);
-  } catch {
-    return false;
-  }
-  if (u.protocol !== "https:" && u.protocol !== "http:") return false;
-  const host = u.hostname.toLowerCase();
-  if (host.startsWith("[") || host === "localhost" || host.endsWith(".localhost") || host.endsWith(".internal")) {
-    return false;
-  }
-  if (/^\d+\.\d+\.\d+\.\d+$/.test(host)) return isPublicIPv4(host);
-  return true;
-}
-
-function isPublicIPv4(ip: string): boolean {
-  const parts = ip.split(".").map(Number);
-  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false;
-  const [a, b, c] = parts;
-  if (a === 0 || a === 10 || a === 127 || a >= 224) return false;
-  if (a === 100 && b >= 64 && b <= 127) return false;
-  if (a === 169 && b === 254) return false;
-  if (a === 172 && b >= 16 && b <= 31) return false;
-  if (a === 192 && b === 168) return false;
-  if (a === 192 && b === 0 && c === 0) return false;
-  if (a === 198 && (b === 18 || b === 19)) return false;
-  return true;
-}
-
-function isPublicIPv6(ip: string): boolean {
-  const v = ip.toLowerCase();
-  if (!v.includes(":")) return false;
-  if (v.startsWith("::")) return false;
-  if (v.includes("ffff:")) return false;
-  if (/^f[cd]/.test(v)) return false;
-  if (/^fe[89ab]/.test(v)) return false;
-  if (v.startsWith("ff")) return false;
-  if (v.startsWith("2001:db8")) return false;
-  if (v.startsWith("64:ff9b")) return false;
-  return true;
 }
 
 async function assertResolvesToPublicAddress(hostname: string): Promise<void> {
@@ -518,6 +476,7 @@ async function parsePlan(text: string): Promise<PlanStep[]> {
 async function createPlan(admin: Admin, userId: string, goal: string, diag: string[]): Promise<PlanStep[]> {
   let lastError: unknown = new AgentError("Planning failed.", true);
   let correction = "";
+  let rawText = "";
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       const prompt =
@@ -525,12 +484,20 @@ async function createPlan(admin: Admin, userId: string, goal: string, diag: stri
         (correction
           ? `Your previous response was invalid: ${correction}. Correct it. Return ONLY valid JSON with a top-level "steps" array; do not use Markdown fences or explanatory text. Every step must have a non-empty title, a listed tool name, and an object input.\\n`
           : "");
-      const text = await callLLM(admin, userId, PLANNER_SYSTEM, prompt, 2048, diag);
-      return await parsePlan(text);
+      rawText = await callLLM(admin, userId, PLANNER_SYSTEM, prompt, 2048, diag);
+      return await parsePlan(rawText);
     } catch (e) {
       lastError = e;
       const message = describeError(e);
-      diag.push(`attempt ${attempt + 1}: ${message}`);
+      // Safe diagnostics only: counts and flags, never the raw model output.
+      // Lets a future failure be told apart (refusal vs. malformed vs.
+      // truncated) without storing or logging the response text.
+      let entry = `attempt ${attempt + 1}: ${message}`;
+      if (/plan|json/i.test(message) && rawText) {
+        const d = planDiagnostics(rawText);
+        entry += ` [diag: len=${d.length}, hasBrace=${d.hasBrace}, hasSteps=${d.hasSteps}]`;
+      }
+      diag.push(entry);
       if (e instanceof AgentError && /plan|json|step|number of steps/i.test(message)) {
         correction = message;
       }
