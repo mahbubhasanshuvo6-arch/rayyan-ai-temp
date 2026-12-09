@@ -97,7 +97,8 @@ ALTER TABLE public.upload_operations ENABLE ROW LEVEL SECURITY;
 -- service_role keeps its default privileges.
 REVOKE ALL ON public.upload_operations FROM anon, authenticated;
 CREATE INDEX IF NOT EXISTS upload_operations_pending_idx
-  ON public.upload_operations (created_at) WHERE status = 'pending';
+  ON public.upload_operations (updated_at)
+  WHERE status IN ('pending', 'processing', 'cleaning');
 
 -- 4. RPC: atomically re-process a document (ONE transaction).
 --    - Locks the row (FOR UPDATE): verifies ownership AND serializes
@@ -556,7 +557,7 @@ COMMIT;
 --    SELECT id, storage_path, document_id, user_id, created_at
 --    FROM public.upload_operations
 --    WHERE status IN ('pending', 'processing', 'cleaning')
-      AND updated_at < now() - interval '15 minutes'
+--      AND updated_at < now() - interval '15 minutes'
 --    ORDER BY created_at;
 --
 -- C. Stale delete claims (claim succeeded but finalize never ran, e.g. the
