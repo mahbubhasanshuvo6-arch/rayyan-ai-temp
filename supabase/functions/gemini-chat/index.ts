@@ -3027,12 +3027,12 @@ Deno.serve(async (req: Request) => {
             }
             // Only try the second model for retryable errors; a 400/401/404
             // (bad model, bad key) would fail the same way on the other model.
-            if (primaryErr && (primaryErr.status === 429 || /rate limit/i.test(primaryErr.message))) {
-              const cooldownSeconds = parseRetryDelay(primaryErr.message);
-              groqCooldownUntil = Date.now() + Math.max(cooldownSeconds * 1000, 30 * 1000);
-            }
             if (!primaryErr || !isRetryable(primaryErr.status, primaryErr.message)) break;
           }
+        }
+        if (!result && primaryErr && (primaryErr.status === 429 || /rate limit/i.test(primaryErr.message))) {
+          const cooldownSeconds = parseRetryDelay(primaryErr.message);
+          groqCooldownUntil = Date.now() + Math.max(cooldownSeconds * 1000, 30 * 1000);
         }
       } else if (primaryProvider === "groq" && !GROQ_KEY) {
         primaryErr = { status: 0, message: "GROQ_API_KEY not configured" };
