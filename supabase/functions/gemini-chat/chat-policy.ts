@@ -9,9 +9,9 @@ const CREATIVE_PATTERN = /(?:গল্প লিখ|একটা গল্প|�
 export function shouldSearchWeb(message: string): boolean {
   const value = (message ?? "").trim();
   if (!value) return false;
-  if (EXPLICIT_RESEARCH_PATTERN.test(value) || LIVE_INFO_PATTERN.test(value)) return true;
-  if (SPECIFIC_FACT_PATTERN.test(value)) return true;
+  if (EXPLICIT_RESEARCH_PATTERN.test(value)) return true;
   if (CREATIVE_PATTERN.test(value)) return false;
+  if (LIVE_INFO_PATTERN.test(value) || SPECIFIC_FACT_PATTERN.test(value)) return true;
   return false;
 }
 
@@ -24,7 +24,7 @@ export function isBlockedAdultHost(hostname: string): boolean {
   if (!host) return true;
   if (ADULT_EXACT_DOMAINS.some((domain) => host === domain || host.endsWith("." + domain))) return true;
   const labels = host.split(/[.\-]/).filter(Boolean);
-  return ADULT_HOST_FRAGMENTS.some((fragment) => labels.some((label) => label === fragment || label.startsWith(fragment) || label.endsWith(fragment)));
+  return ADULT_HOST_FRAGMENTS.some((fragment) => labels.some((label) => label === fragment || label.startsWith(fragment)));
 }
 
 /** A hard-answer fallback must not inherit the 512-token fast-answer cap. */
