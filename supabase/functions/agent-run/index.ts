@@ -1,6 +1,7 @@
 // agent-run: plan-time tool validation removed; input validated at execution.
 import { createClient, type SupabaseClient } from "npm:@supabase/supabase-js@2";
 import { taskOutcome } from "./completion.ts";
+import { extractJsonObject, parseJsonLenient } from "./plan.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -486,12 +487,15 @@ interface PlanStep {
 }
 
 async function parsePlan(text: string): Promise<PlanStep[]> {
-  const start = text.indexOf("{");
-  const end = text.lastIndexOf("}");
-  if (start < 0 || end <= start) throw new AgentError("The plan was not valid JSON.", true);
+  // Robust bounded JSON extraction: strip Markdown fences, find the first
+  // balanced JSON object (string-aware brace matching), and repair a single
+  // trailing comma. Schema validation below is unchanged and strict, so a
+  // well-formed but invalid plan still fails here.
+  const jsonText = extractJsonObject(text);
+  if (!jsonText) throw new AgentError("The plan was not valid JSON.", true);
   let parsed: unknown;
   try {
-    parsed = JSON.parse(text.slice(start, end + 1));
+    parsed = parseJsonLenient(jsonText);
   } catch {
     throw new AgentError("The plan was not valid JSON.", true);
   }
