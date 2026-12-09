@@ -2957,6 +2957,9 @@ Deno.serve(async (req: Request) => {
       } else if (primaryProvider === "huggingface" && !HF_TOKEN) {
         primaryErr = { status: 0, message: "HF_TOKEN not configured" };
         result = null as unknown as ProviderResult;
+      } else if (primaryProvider === "groq" && GROQ_KEY && Date.now() < groqCooldownUntil) {
+        primaryErr = { status: 429, message: "Groq rate-limit cooldown active; use configured fallback providers." };
+        result = null as unknown as ProviderResult;
       } else if (primaryProvider === "groq" && GROQ_KEY) {
         // Fast Response System (v22): route simple questions to the small
         // fast model (20B, 512 tokens) and hard ones to the big model
@@ -3024,6 +3027,10 @@ Deno.serve(async (req: Request) => {
             }
             // Only try the second model for retryable errors; a 400/401/404
             // (bad model, bad key) would fail the same way on the other model.
+            if (primaryErr && (primaryErr.status === 429 || /rate limit/i.test(primaryErr.message))) {
+              const cooldownSeconds = parseRetryDelay(primaryErr.message);
+              groqCooldownUntil = Date.now() + Math.max(cooldownSeconds * 1000, 30 * 1000);
+            }
             if (!primaryErr || !isRetryable(primaryErr.status, primaryErr.message)) break;
           }
         }
