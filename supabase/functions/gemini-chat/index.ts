@@ -3630,9 +3630,9 @@ Deno.serve(async (req: Request) => {
                 } catch (fe) {
                   const ferr = fe as Error & { status?: number };
                   const safeMessage = (ferr.message || "unknown provider error")
-                    .replace(/Bearer\\s+\\S+/gi, "Bearer [redacted]")
+                    .replace(/Bearer\s+\S+/gi, "Bearer [redacted]")
                     .replace(/(?:gsk_[A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9_-]{8,})/g, "[redacted]")
-                    .replace(/\\s+/g, " ")
+                    .replace(/\s+/g, " ")
                     .slice(0, 240);
                   followErrors.push(`${fp.name}: ${safeMessage}`);
                   console.warn("[gemini-chat] research_followup_provider_failure", JSON.stringify({
