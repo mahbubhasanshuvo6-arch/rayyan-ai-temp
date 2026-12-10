@@ -58,6 +58,7 @@ import { fallbackOutputTokens, isBlockedAdultHost, parseRateLimitRetrySeconds, s
 // is emitted at all, and the request is rejected with 403.
 const ALLOWED_ORIGINS = new Set([
   "https://mahbubhasanshuvo6-arch.github.io",
+  "https://rayyan-ai-worker-preview.mahbubhasanshuvo6.workers.dev",
   "https://localhost",
   "capacitor://localhost",
   "http://localhost:5173",
