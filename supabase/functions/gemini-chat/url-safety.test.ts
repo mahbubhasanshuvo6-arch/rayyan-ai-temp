@@ -1,13 +1,22 @@
-// URL-safety regression tests (Phase B).
+// URL-safety regression tests (Phase B + Review 2026-12-10).
 // Covers: private-IP literals, loopback, CGNAT, link-local, IPv6 private
 // ranges, localhost/internal hosts, non-http protocols, and the
 // redirect-target rule (a redirect target must itself be a public URL).
-// The live DNS check (assertResolvesToPublicAddress) and the redirect:
-// "error" fetch option need live DNS/network and are verified by code
-// inspection, not by these tests — see the module header.
+// The DNS check, redirect rejection and timeout are covered by deterministic
+// mock-based tests below (injected resolver + injected fetch) — no live
+// network is used by any test in this file.
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { isPublicUrl, isPublicIPv4, isPublicIPv6 } from "./url-safety.ts";
+import {
+  assertResolvesToPublicAddress,
+  fetchUrlText,
+  isPublicIPv4,
+  isPublicIPv6,
+  isPublicUrl,
+  type DnsResolver,
+  type FetchLike,
+  type FetchLikeResponse,
+} from "./url-safety.ts";
 
 describe("isPublicUrl — private IP literals are blocked", () => {
   it("blocks loopback 127.0.0.1", () => {
@@ -97,5 +106,203 @@ describe("isPublicIPv6 — private ranges", () => {
   it("allows global unicast addresses", () => {
     assert.equal(isPublicIPv6("2606:4700:4700::1111"), true);
     assert.equal(isPublicIPv6("2001:4860:4860::8888"), true);
+  });
+});
+
+describe("assertResolvesToPublicAddress — mock resolver", () => {
+  const resolverFor = (a: string[], aaaa: string[]): DnsResolver =>
+    async (_h, t) => (t === "A" ? a : aaaa);
+
+  it("resolves when every address is public", async () => {
+    await assertResolvesToPublicAddress(
+      "example.com",
+      resolverFor(["93.184.216.34"], ["2606:2800:220:1:248:1893:25c8:1946"]),
+    );
+  });
+
+  it("throws when any A address is private", async () => {
+    await assert.rejects(
+      () => assertResolvesToPublicAddress("example.com", resolverFor(["93.184.216.34", "10.0.0.5"], [])),
+      /not a public web page/,
+    );
+  });
+
+  it("throws on loopback and link-local IPv6", async () => {
+    await assert.rejects(
+      () => assertResolvesToPublicAddress("example.com", resolverFor([], ["::1"])),
+      /not a public web page/,
+    );
+    await assert.rejects(
+      () => assertResolvesToPublicAddress("example.com", resolverFor([], ["fe80::1"])),
+      /not a public web page/,
+    );
+  });
+
+  it("throws when nothing resolves (unverifiable)", async () => {
+    await assert.rejects(
+      () => assertResolvesToPublicAddress("example.com", resolverFor([], [])),
+      /could not be verified/,
+    );
+  });
+
+  it("treats a failing resolver as unverifiable", async () => {
+    const failing: DnsResolver = async () => {
+      throw new Error("DNS down");
+    };
+    await assert.rejects(
+      () => assertResolvesToPublicAddress("example.com", failing),
+      /could not be verified/,
+    );
+  });
+});
+
+describe("fetchUrlText — mock fetch and resolver (no live network)", () => {
+  const publicResolver: DnsResolver = async (_h, t) => (t === "A" ? ["93.184.216.34"] : []);
+  const privateResolver: DnsResolver = async (_h, t) => (t === "A" ? ["10.0.0.5"] : []);
+
+  function mockResponse(body: string, opts: { status?: number; url?: string; contentType?: string } = {}): FetchLikeResponse {
+    const status = opts.status ?? 200;
+    return {
+      ok: status >= 200 && status < 300,
+      status,
+      url: opts.url ?? "https://example.com/page",
+      headers: new Headers({ "content-type": opts.contentType ?? "text/html" }),
+      text: async () => body,
+    };
+  }
+
+  it("blocks adult hosts without calling fetch", async () => {
+    let called = 0;
+    const fetchImpl: FetchLike = async () => {
+      called++;
+      return mockResponse("x");
+    };
+    const r = await fetchUrlText("https://pornhub.com/video", 20000, { resolveDns: publicResolver, fetchImpl });
+    assert.equal(r.ok, false);
+    assert.match(r.text, /adult/);
+    assert.equal(called, 0);
+  });
+
+  it("blocks private URL literals without calling fetch", async () => {
+    let called = 0;
+    const fetchImpl: FetchLike = async () => {
+      called++;
+      return mockResponse("x");
+    };
+    const r = await fetchUrlText("http://127.0.0.1/admin", 20000, { resolveDns: publicResolver, fetchImpl });
+    assert.equal(r.ok, false);
+    assert.match(r.text, /not public/);
+    assert.equal(called, 0);
+  });
+
+  it("blocks invalid URLs without calling fetch", async () => {
+    let called = 0;
+    const fetchImpl: FetchLike = async () => {
+      called++;
+      return mockResponse("x");
+    };
+    const r = await fetchUrlText("not a url", 20000, { resolveDns: publicResolver, fetchImpl });
+    assert.equal(r.ok, false);
+    assert.match(r.text, /invalid URL/);
+    assert.equal(called, 0);
+  });
+
+  it("blocks a hostname that resolves to a private IP, before fetch", async () => {
+    let called = 0;
+    const fetchImpl: FetchLike = async () => {
+      called++;
+      return mockResponse("x");
+    };
+    const r = await fetchUrlText("https://example.com/", 20000, { resolveDns: privateResolver, fetchImpl });
+    assert.equal(r.ok, false);
+    assert.match(r.text, /not a public web page/);
+    assert.equal(called, 0);
+  });
+
+  it("blocks a redirect target on a private host", async () => {
+    const fetchImpl: FetchLike = async () => mockResponse("secret", { url: "http://127.0.0.1/x" });
+    const r = await fetchUrlText("https://example.com/", 20000, { resolveDns: publicResolver, fetchImpl });
+    assert.equal(r.ok, false);
+    assert.match(r.text, /redirect target is not public/);
+  });
+
+  it("re-checks DNS for the final URL after a redirect", async () => {
+    const resolver: DnsResolver = async (h, t) => {
+      if (h === "sub.example.com") return t === "A" ? ["192.168.1.1"] : [];
+      return t === "A" ? ["93.184.216.34"] : [];
+    };
+    const fetchImpl: FetchLike = async () => mockResponse("x", { url: "https://sub.example.com/page" });
+    const r = await fetchUrlText("https://example.com/", 20000, { resolveDns: resolver, fetchImpl });
+    assert.equal(r.ok, false);
+    assert.match(r.text, /not a public web page/);
+  });
+
+  it("passes redirect:error and the RayyanAI user agent to fetch", async () => {
+    let seenInit: RequestInit | undefined;
+    const fetchImpl: FetchLike = async (_url, init) => {
+      seenInit = init;
+      return mockResponse("hello");
+    };
+    const r = await fetchUrlText("https://example.com/", 20000, { resolveDns: publicResolver, fetchImpl });
+    assert.equal(r.ok, true);
+    assert.equal(seenInit?.redirect, "error");
+    const headers = seenInit?.headers as Record<string, string>;
+    assert.match(headers["User-Agent"], /RayyanAI/);
+  });
+
+  it("returns fetch errors (e.g. a redirect rejected by the fetch layer)", async () => {
+    const fetchImpl: FetchLike = async () => {
+      throw new TypeError("redirect");
+    };
+    const r = await fetchUrlText("https://example.com/", 20000, { resolveDns: publicResolver, fetchImpl });
+    assert.equal(r.ok, false);
+    assert.match(r.text, /redirect/);
+  });
+
+  it("aborts a hanging fetch after the timeout", async () => {
+    const hangingFetch: FetchLike = (_url, init) =>
+      new Promise<FetchLikeResponse>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () =>
+          reject(new DOMException("The operation was aborted.", "AbortError")),
+        );
+      });
+    const r = await fetchUrlText("https://example.com/", 20000, {
+      resolveDns: publicResolver,
+      fetchImpl: hangingFetch,
+      timeoutMs: 10,
+    });
+    assert.equal(r.ok, false);
+    assert.match(r.text, /abort/i);
+  });
+
+  it("blocks non-text content types", async () => {
+    const fetchImpl: FetchLike = async () => mockResponse("%PDF-1.4", { contentType: "application/pdf" });
+    const r = await fetchUrlText("https://example.com/file.pdf", 20000, { resolveDns: publicResolver, fetchImpl });
+    assert.equal(r.ok, false);
+    assert.match(r.text, /non-text/);
+  });
+
+  it("returns HTTP errors with their status", async () => {
+    const fetchImpl: FetchLike = async () => mockResponse("not found", { status: 404, contentType: "text/plain" });
+    const r = await fetchUrlText("https://example.com/missing", 20000, { resolveDns: publicResolver, fetchImpl });
+    assert.equal(r.ok, false);
+    assert.equal(r.status, 404);
+    assert.match(r.text, /HTTP 404/);
+  });
+
+  it("truncates oversized responses to maxSize", async () => {
+    const fetchImpl: FetchLike = async () => mockResponse("x".repeat(1000), { contentType: "text/plain" });
+    const r = await fetchUrlText("https://example.com/big", 100, { resolveDns: publicResolver, fetchImpl });
+    assert.equal(r.ok, true);
+    assert.equal(r.text.length, 100);
+  });
+
+  it("strips scripts/styles/tags from HTML before returning text", async () => {
+    const fetchImpl: FetchLike = async () =>
+      mockResponse("<html><head><style>.a{}</style></head><body><script>evil()</script><p>Hello world</p></body></html>");
+    const r = await fetchUrlText("https://example.com/page", 20000, { resolveDns: publicResolver, fetchImpl });
+    assert.equal(r.ok, true);
+    assert.match(r.text, /Hello world/);
+    assert.doesNotMatch(r.text, /evil\(\)/);
   });
 });
