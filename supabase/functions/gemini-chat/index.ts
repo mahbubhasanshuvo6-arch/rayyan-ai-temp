@@ -3711,7 +3711,7 @@ Deno.serve(async (req: Request) => {
               // Phase 1: re-filter before appending — unfiltered sources must
               // never reach a user-visible reply (tavilySearch already
               // filters; this is defense in depth).
-              const safeResults = filterTavilyResults(tav.results);
+              const safeResults = sourceAssessment.qualifiedSources;
               if (safeResults.length > 0 && !/তথ্যসূত্র|https?:\/\//.test(citedText)) {
                 const srcLines = safeResults.slice(0, 5).map((r, i) => `${i + 1}. ${r.title}\n${r.url}`);
                 citedText += `\n\nতথ্যসূত্র:\n${srcLines.join("\n")}`;
