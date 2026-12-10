@@ -4,10 +4,14 @@ import {
   buildFallbackQueries,
   buildInsufficientWarning,
   claimStatusForReply,
+  countRejectionReasons,
   downgradeVerifiedText,
   extractRelevantPassage,
+  mergeSearchResults,
   passageSupportsClaim,
+  shouldRetrySearch,
   sourceDisplayLabel,
+  truncateText,
   validateCitations,
 } from "./research-evidence.ts";
 
@@ -134,4 +138,117 @@ test("Tier A and Tier B labels are always shown differently", () => {
   assert.ok(b.includes("Tier B"));
   assert.ok(b.includes("তারিখ অজানা"));
   assert.notEqual(a, b);
+});
+
+// ---------- Phase B regression tests ----------
+
+test("fallback search merges batches and drops duplicate URLs", () => {
+  const first = [
+    { url: "https://en.banglapedia.org/a", content: "one" },
+    { url: "https://museum.cu.ac.bd/b", content: "two" },
+  ];
+  const fresh = [
+    { url: "https://museum.cu.ac.bd/b", content: "two again" },
+    { url: "https://www.britannica.com/c", content: "three" },
+    { url: "  https://en.banglapedia.org/a  ", content: "one again" },
+  ];
+  const merged = mergeSearchResults(first, fresh);
+  assert.deepEqual(merged.map((r) => r.url), [
+    "https://en.banglapedia.org/a",
+    "https://museum.cu.ac.bd/b",
+    "https://www.britannica.com/c",
+  ]);
+  // First occurrence wins (content not overwritten by the duplicate).
+  assert.equal(merged[1].content, "two");
+  assert.deepEqual(mergeSearchResults([], fresh).length, 3);
+  assert.deepEqual(mergeSearchResults(first, []), first);
+});
+
+test("retry decision: only when results exist, not sufficient, attempts remain", () => {
+  assert.equal(shouldRetrySearch(false, 5, 1), true);
+  assert.equal(shouldRetrySearch(false, 5, 2), true);
+  assert.equal(shouldRetrySearch(false, 5, 3), false); // attempts exhausted
+  assert.equal(shouldRetrySearch(false, 0, 1), false); // nothing to build on
+  assert.equal(shouldRetrySearch(true, 5, 1), false); // already sufficient
+  assert.equal(shouldRetrySearch(false, 5, 1, 1), false); // maxAttempts = 1
+});
+
+test("oversized responses are hard-capped by truncateText", () => {
+  const huge = "x".repeat(100_000);
+  assert.equal(truncateText(huge, 20000).length, 20000);
+  assert.equal(truncateText("hello", 5), "hello");
+  assert.equal(truncateText("hello world", 5), "hello");
+  assert.equal(truncateText("", 20000), "");
+  assert.equal(truncateText("hello", 0), "");
+  assert.equal(truncateText("hello", -3), "");
+});
+
+test("rejection reasons are counted for the warning; unknown reasons ignored", () => {
+  assert.deepEqual(
+    countRejectionReasons([
+      { reason: "untrusted_host" },
+      { reason: "untrusted_host" },
+      { reason: "thin_excerpt" },
+      { reason: "not_a_reason" },
+    ]),
+    { untrusted_host: 2, thin_excerpt: 1 },
+  );
+  assert.deepEqual(countRejectionReasons([]), {});
+});
+
+test("invalid citations: empty source list, case-mismatched URL, duplicate markers", () => {
+  const none = validateCitations("As stated [1].", []);
+  assert.deepEqual(none.invalidNumbers, [1]);
+  assert.equal(none.valid, false);
+
+  // URLs must match exactly — a case-different URL is a different URL.
+  const caseMismatch = validateCitations("See https://EN.BANGLAPEDIA.ORG/a.", qualified);
+  assert.deepEqual(caseMismatch.unknownUrls, ["https://EN.BANGLAPEDIA.ORG/a"]);
+  assert.equal(caseMismatch.valid, false);
+
+  // Duplicate [1] markers are counted once.
+  const dup = validateCitations("See [1] and again [1].", qualified);
+  assert.deepEqual(dup.validNumbers, [1]);
+  assert.deepEqual(dup.invalidNumbers, []);
+});
+
+test("conflicting evidence markers: Bangla and English variants", () => {
+  assert.equal(claimStatusForReply("সূত্রগুলোর মধ্যে ভিন্ন মত আছে।"), "CONFLICTING");
+  assert.equal(claimStatusForReply("এ নিয়ে দ্বিমত রয়েছে।"), "CONFLICTING");
+  assert.equal(claimStatusForReply("The sources contradict each other on the date."), "CONFLICTING");
+  assert.equal(claimStatusForReply("Historians disagree about the year."), "CONFLICTING");
+  assert.equal(claimStatusForReply("Two sources agree on the date."), "UNVERIFIED");
+  assert.equal(claimStatusForReply(""), "UNVERIFIED");
+});
+
+test("downgrade handles punctuation, multiple occurrences, and leaves UNVERIFIED alone", () => {
+  const punct = downgradeVerifiedText("Claim VERIFIED. Next sentence.");
+  assert.equal(punct.replaced, 1);
+  assert.equal(punct.text, "Claim UNVERIFIED. Next sentence.");
+  assert.equal(/\bVERIFIED\b/.test(punct.text), false);
+
+  const already = downgradeVerifiedText("Already UNVERIFIED, nothing to do.");
+  assert.equal(already.replaced, 0);
+  assert.equal(already.text, "Already UNVERIFIED, nothing to do.");
+});
+
+test("missing passage: numeric tokens and stopword-only claims", () => {
+  // Bangla year token present in the passage -> consistent (not proof).
+  assert.equal(passageSupportsClaim("১৯৭১ সালের যুদ্ধ", qualified[0].content ?? ""), true);
+  // No shared token at all -> unsupported.
+  assert.equal(passageSupportsClaim("চাঁদে অবতরণের বিবরণ", qualified[0].content ?? ""), false);
+  // Only stopwords -> abstain, never flag.
+  assert.equal(passageSupportsClaim("কি এবং কেন", qualified[0].content ?? ""), true);
+});
+
+test("insufficient warning without rejection reasons omits that line", () => {
+  const warning = buildInsufficientWarning({
+    query: "test",
+    attempts: 1,
+    foundCount: 0,
+    qualifiedCount: 0,
+    rejectionCounts: {},
+  });
+  assert.ok(warning.includes("0টি উৎস"));
+  assert.ok(!warning.includes("বাতিলের কারণ"));
 });
