@@ -3712,6 +3712,7 @@ Deno.serve(async (req: Request) => {
               // never reach a user-visible reply (tavilySearch already
               // filters; this is defense in depth).
               const safeResults = sourceAssessment.qualifiedSources;
+              citedText += "\n\nযাচাইয়ের সীমা: Rayyan দুটি পৃথক প্রাতিষ্ঠানিক উৎসের ডোমেইন ও সার্চ-স্নিপেট পরীক্ষা করেছে; প্রতিটি দাবির মূল নথিতে সমর্থন আছে কি না তা স্বয়ংক্রিয়ভাবে প্রমাণিত হয়নি। তাই কোনো দাবিকে চূড়ান্তভাবে VERIFIED ধরে নেবেন না।";
               if (safeResults.length > 0 && !/তথ্যসূত্র|https?:\/\//.test(citedText)) {
                 const srcLines = safeResults.slice(0, 5).map((r, i) => `${i + 1}. ${r.title}\n${r.url}`);
                 citedText += `\n\nতথ্যসূত্র:\n${srcLines.join("\n")}`;
