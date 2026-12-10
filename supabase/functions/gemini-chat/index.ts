@@ -47,7 +47,9 @@
 // Knowledge Base upgrade: shared + private search, document chunks, Groq injection.
 
 import { createClient } from "npm:@supabase/supabase-js@2.57.4";
-import { assessResearchSources, fallbackOutputTokens, isBlockedAdultHost, parseRateLimitRetrySeconds, shouldSearchWeb } from "./chat-policy.ts";
+import { assessResearchSources, fallbackOutputTokens, isBlockedAdultHost, parseRateLimitRetrySeconds, researchTrustTier, shouldSearchWeb, sourceKind } from "./chat-policy.ts";
+import { buildFallbackQueries, buildInsufficientWarning, claimStatusForReply, countRejectionReasons, downgradeVerifiedText, extractRelevantPassage, mergeSearchResults, shouldRetrySearch, sourceDisplayLabel, truncateText, validateCitations } from "./research-evidence.ts";
+import { isPublicIPv4, isPublicIPv6, isPublicUrl } from "./url-safety.ts";
 
 // Phase 1 (security): CORS is restricted to the app's own origins — the
 // same ALLOWED_ORIGINS list session-manager uses. CORS is never a
@@ -1661,55 +1663,10 @@ function stripToolBlock(text: string): string {
   return text.replace(TOOL_RE, "").trim();
 }
 
-// SSRF guard (Phase 1): unified with agent-run's guard (isPublicUrl +
-// isPublicIPv4/isPublicIPv6 + assertResolvesToPublicAddress). The previous
-// guard only checked IP literals — a public hostname that resolves to a
-// private IP (DNS rebinding) was NOT blocked, CGNAT 100.64/10 was not
-// blocked, and IPv6 private ranges were not blocked. Now every fetch
-// resolves the hostname and requires ALL resolved addresses to be public,
-// and redirects are rejected outright (redirect: "error").
-function isPublicUrl(raw: string): boolean {
-  let u: URL;
-  try {
-    u = new URL(raw);
-  } catch {
-    return false;
-  }
-  if (u.protocol !== "https:" && u.protocol !== "http:") return false;
-  const host = u.hostname.toLowerCase();
-  if (host.startsWith("[") || host === "localhost" || host.endsWith(".localhost") || host.endsWith(".internal")) {
-    return false;
-  }
-  if (/^\d+\.\d+\.\d+\.\d+$/.test(host)) return isPublicIPv4(host);
-  return true;
-}
-
-function isPublicIPv4(ip: string): boolean {
-  const parts = ip.split(".").map(Number);
-  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false;
-  const [a, b, c] = parts;
-  if (a === 0 || a === 10 || a === 127 || a >= 224) return false;
-  if (a === 100 && b >= 64 && b <= 127) return false; // CGNAT
-  if (a === 169 && b === 254) return false; // link-local
-  if (a === 172 && b >= 16 && b <= 31) return false;
-  if (a === 192 && b === 168) return false;
-  if (a === 192 && b === 0 && c === 0) return false;
-  if (a === 198 && (b === 18 || b === 19)) return false; // benchmarking
-  return true;
-}
-
-function isPublicIPv6(ip: string): boolean {
-  const v = ip.toLowerCase();
-  if (!v.includes(":")) return false;
-  if (v.startsWith("::")) return false; // unspecified / loopback
-  if (v.includes("ffff:")) return false; // IPv4-mapped
-  if (/^f[cd]/.test(v)) return false; // unique-local fc00::/7
-  if (/^fe[89ab]/.test(v)) return false; // link-local fe80::/10
-  if (v.startsWith("ff")) return false; // multicast
-  if (v.startsWith("2001:db8")) return false; // documentation
-  if (v.startsWith("64:ff9b")) return false; // NAT64 well-known prefix
-  return true;
-}
+// SSRF literal guards (isPublicUrl/isPublicIPv4/isPublicIPv6) live in
+// url-safety.ts (Phase B) so they are unit-testable in isolation.
+// The DNS check below (assertResolvesToPublicAddress) still needs live
+// DNS and stays here; redirects are rejected outright (redirect: "error").
 
 // Resolve a hostname and require EVERY resolved address (A and AAAA) to be
 // a public address. Throws when the hostname cannot be verified or any
@@ -1789,7 +1746,7 @@ async function fetchUrlText(url: string, maxSize = 20000): Promise<{ ok: boolean
         .replace(/\s+/g, " ")
         .trim();
     }
-    const truncated = cleaned.slice(0, maxSize);
+    const truncated = truncateText(cleaned, maxSize);
     return { ok: true, text: truncated, status: res.status, finalUrl };
   } catch (e) {
     return { ok: false, text: e instanceof Error ? e.message : "Fetch failed.", status: 0, finalUrl: url };
@@ -1807,6 +1764,13 @@ interface TavilyResult {
   url: string;
   content: string;
   score: number;
+  // Phase B: Tavily returns published_date mainly for news results.
+  published_date?: string;
+  // Phase B: set by the research flow only — trust tier/kind from
+  // assessResearchSources, and whether the full page was fetched.
+  trustTier?: "A" | "B";
+  sourceKind?: "primary" | "secondary" | "reference";
+  pageChecked?: boolean;
 }
 interface TavilyResponse {
   ok: boolean;
@@ -1872,7 +1836,7 @@ function filterTavilyResults(results: TavilyResult[]): TavilyResult[] {
   return results.filter((r) => !isBlockedTavilyResult(r));
 }
 
-async function tavilySearch(query: string, maxResults = 5): Promise<TavilyResponse> {
+async function tavilySearch(query: string, maxResults = 5, depth: "basic" | "advanced" = "basic"): Promise<TavilyResponse> {
   const q = (query ?? "").trim().slice(0, 400);
   if (!q) return { ok: false, results: [], error: "Empty search query." };
   if (!TAVILY_KEY) {
@@ -1894,7 +1858,7 @@ async function tavilySearch(query: string, maxResults = 5): Promise<TavilyRespon
       body: JSON.stringify({
         query: q,
         max_results: Math.min(Math.max(maxResults, 1), 8),
-        search_depth: "basic",
+        search_depth: depth,
         exclude_domains: ADULT_DOMAIN_EXCLUDE_LIST,
         include_answer: true,
       }),
@@ -1929,6 +1893,7 @@ async function tavilySearch(query: string, maxResults = 5): Promise<TavilyRespon
           url: String(r.url ?? "").slice(0, 500),
           content: String(r.content ?? "").slice(0, 1200),
           score: Number(r.score ?? 0),
+          published_date: typeof r.published_date === "string" ? r.published_date.slice(0, 20) : undefined,
         })).filter((r: TavilyResult) => r.url && !isBlockedTavilyResult(r))
       : [];
     return { ok: true, results, error: null };
@@ -1953,9 +1918,14 @@ function formatTavilyForModel(tav: TavilyResponse): string {
   // follow-up prompt stays well under Groq's free-tier TPM limit (8000
   // tokens/min on gpt-oss-20b). Top 3 results, 800 chars each. The
   // frontend still receives all 5 sources in the `sources` field.
-  const lines = tav.results.slice(0, 3).map((r, i) =>
-    `[${i + 1}] ${r.title}\nURL: ${r.url}\n${r.content.slice(0, 800)}`
-  );
+  const lines = tav.results.slice(0, 3).map((r, i) => {
+    // Phase B: tell the model the trust tier/kind/date and whether the
+    // text is a relevant passage from the full page or only a snippet.
+    const label = r.trustTier
+      ? `Source: ${sourceDisplayLabel(r.trustTier, r.sourceKind ?? "secondary", r.published_date)}${r.pageChecked ? " · পূর্ণ পৃষ্ঠা যাচাই করা হয়েছে" : " · স্নিপেট"}`
+      : null;
+    return `[${i + 1}] ${r.title}\nURL: ${r.url}${label ? `\n${label}` : ""}\n${r.content.slice(0, 800)}`;
+  });
   return `\n\nWEB SEARCH RESULTS (from Tavily — cite these URLs verbatim, do not invent or modify URLs):\n${lines.join("\n\n")}\n\nWhen you use information from these results, cite the source as a numbered reference using the exact URL above. Clearly distinguish web-sourced facts from your own explanation. If the results do not fully answer the question, say so and supplement with your own knowledge marked as general explanation.`;
 }
 
@@ -3483,17 +3453,48 @@ Deno.serve(async (req: Request) => {
             }
             // Build a follow-up turn: the model's tool request + the search
             // results, asking it to answer with citations.
-            const safeSearchResults = filterTavilyResults(tav.results);
-            const sourceAssessment = assessResearchSources(safeSearchResults);
+            // Phase B: the relevance check now receives the user's message,
+            // and a fallback search runs when the first results are not
+            // enough (max 3 searches total, only when results exist).
+            let searchAttempts = 1;
+            let allSearchResults = filterTavilyResults(tav.results);
+            let sourceAssessment = assessResearchSources(allSearchResults, message);
+            for (const fallbackQuery of buildFallbackQueries(message)) {
+              if (!shouldRetrySearch(sourceAssessment.sufficient, allSearchResults.length, searchAttempts)) break;
+              searchAttempts += 1;
+              const depth = searchAttempts >= 3 ? "advanced" : "basic";
+              const ftav = await tavilySearch(fallbackQuery, 8, depth);
+              void logUsage(supabase, "tavily", "tavily-search", "web_search", 0, 0, 0, ftav.ok ? "success" : "error", ftav.error, userId, ownerLabel);
+              if (!ftav.ok) continue;
+              allSearchResults = mergeSearchResults(allSearchResults, filterTavilyResults(ftav.results));
+              sourceAssessment = assessResearchSources(allSearchResults, message);
+            }
             if (!sourceAssessment.sufficient) {
-              const leadSources = safeSearchResults.slice(0, 8).map((r) => ({
-                title: r.title,
-                url: r.url,
-                source_quality: "UNVERIFIED_LEAD_NOT_COUNTED_AS_INDEPENDENT_EVIDENCE",
-              }));
-              const warning = "গবেষণার জন্য অন্তত দুটি পৃথক ও গ্রহণযোগ্য প্রাতিষ্ঠানিক/একাডেমিক উৎসের পর্যাপ্ত পাঠ্য-প্রমাণ পাওয়া যায়নি। তাই কোনো ঐতিহাসিক দাবি VERIFIED হিসেবে দিচ্ছি না। নিচের লিংকগুলো কেবল অনুসন্ধানের সূত্র—প্রমাণিত তথ্য নয়।";
+              const rejectionCounts = countRejectionReasons(sourceAssessment.rejectedReasons);
+              const leadSources = allSearchResults.slice(0, 8).map((r) => {
+                let host = "";
+                try { host = new URL(r.url).hostname.toLowerCase().replace(/^www\./, ""); } catch { /* keep "" */ }
+                const tier = researchTrustTier(host);
+                const label = tier ? sourceDisplayLabel(tier, sourceKind(host), r.published_date) : "অযোগ্য উৎস · তারিখ অজানা";
+                return {
+                  title: r.title,
+                  url: r.url,
+                  tier: tier ?? undefined,
+                  kind: sourceKind(host),
+                  published_date: r.published_date,
+                  source_quality: "UNVERIFIED_LEAD_NOT_COUNTED_AS_INDEPENDENT_EVIDENCE",
+                  label,
+                };
+              });
+              const warning = buildInsufficientWarning({
+                query: message,
+                attempts: searchAttempts,
+                foundCount: allSearchResults.length,
+                qualifiedCount: sourceAssessment.qualifiedSources.length,
+                rejectionCounts,
+              });
               return json({
-                reply: warning + (leadSources.length ? "\n\nঅনুসন্ধানের সূত্র:\n" + leadSources.map((r, i) => String(i + 1) + ". " + r.title + "\n" + r.url).join("\n\n") : ""),
+                reply: warning + (leadSources.length ? "\n\nঅনুসন্ধানের সূত্র:\n" + leadSources.map((r, i) => String(i + 1) + ". " + r.title + " (" + r.label + ")\n" + r.url).join("\n\n") : ""),
                 error_code: "research_evidence_insufficient",
                 web_search_performed: true,
                 source_verification_status: sourceAssessment.status,
@@ -3503,9 +3504,32 @@ Deno.serve(async (req: Request) => {
             }
             // Distinct, institutionally accountable publisher domains are passed
             // as evidence. This is source-diversity screening, NOT claim proof.
-            const qualifiedTav = { ...tav, results: sourceAssessment.qualifiedSources };
+            // Phase B: fetch the full page for the top 2 qualified sources
+            // and replace the Tavily snippet with the relevant passage —
+            // within the same per-source budget in formatTavilyForModel.
+            // A fetch failure keeps the snippet; it never fails the request.
+            const qualifiedMetaByUrl = new Map(sourceAssessment.qualifiedMeta.map((m) => [m.url, m]));
+            const enrichedSources: TavilyResult[] = [];
+            for (const r of sourceAssessment.qualifiedSources) {
+              const meta = qualifiedMetaByUrl.get(r.url);
+              const enriched: TavilyResult = {
+                ...r,
+                trustTier: meta?.tier,
+                sourceKind: meta?.kind,
+                pageChecked: false,
+              };
+              if (enrichedSources.length < 2) {
+                const fetched = await fetchUrlText(r.url);
+                if (fetched.ok && fetched.text.trim()) {
+                  enriched.content = extractRelevantPassage(fetched.text, message, 1500);
+                  enriched.pageChecked = true;
+                }
+              }
+              enrichedSources.push(enriched);
+            }
+            const qualifiedTav = { ...tav, results: enrichedSources };
             const researchContext = formatTavilyForModel(qualifiedTav);
-            const citationInstruction = "\n\nUsing ONLY the qualified WEB SEARCH RESULTS above, answer the user's original question. Follow these rules strictly:\n1. The supplied text is a search-result excerpt, not necessarily the full page. Never claim you read the full page or document unless its full text is present.\n2. Cite each factual claim immediately with numbered sources and the exact URLs provided. Never invent or modify URLs.\n3. A source counts only for claims its supplied text actually supports. If the excerpt does not support a claim, mark that claim UNVERIFIED.\n4. Two different URLs from the same publisher/domain are NOT independent sources.\n5. Do NOT use the word VERIFIED for an individual claim merely because two domains were found. The server only checked source diversity; claim-level truth has NOT been machine-verified.\n6. If sources conflict, describe the conflict and do not choose a side without stronger evidence.\n7. Distinguish sourced facts from explanation. Do not fill gaps from model memory.\n8. Reply in the user's language.";
+            const citationInstruction = "\n\nUsing ONLY the qualified WEB SEARCH RESULTS above, answer the user's original question. Follow these rules strictly:\n1. The supplied text is a relevant passage from the full page when the source is marked 'পূর্ণ পৃষ্ঠা যাচাই করা হয়েছে', otherwise a search-result excerpt. Never claim you read a full page you were only given an excerpt of.\n2. Cite each factual claim immediately with numbered sources and the exact URLs provided. Never invent or modify URLs.\n3. A source counts only for claims its supplied text actually supports. If the excerpt does not support a claim, mark that claim UNVERIFIED.\n4. Two different URLs from the same publisher/domain are NOT independent sources.\n5. Do NOT use the word VERIFIED for an individual claim merely because two domains were found. The server only checked source diversity; claim-level truth has NOT been machine-verified.\n6. If sources conflict, describe the conflict and do not choose a side without stronger evidence.\n7. Distinguish sourced facts from explanation. Do not fill gaps from model memory.\n8. Reply in the user's language.\n9. If two qualified sources disagree about a fact, mark that fact CONFLICTING and do not call it VERIFIED.\n10. Treat Tier B sources as weaker evidence than Tier A. A claim supported only by Tier B sources is not firmly established — say so.";
             // Strip tool instructions from the system prompt for the follow-up
             // call. Otherwise the model sees the web_search tool instructions
             // again and re-emits a tool block instead of producing a text
@@ -3712,14 +3736,33 @@ Deno.serve(async (req: Request) => {
               // never reach a user-visible reply (tavilySearch already
               // filters; this is defense in depth).
               const safeResults = sourceAssessment.qualifiedSources;
-              citedText += "\n\nযাচাইয়ের সীমা: Rayyan দুটি পৃথক প্রাতিষ্ঠানিক উৎসের ডোমেইন ও সার্চ-স্নিপেট পরীক্ষা করেছে; প্রতিটি দাবির মূল নথিতে সমর্থন আছে কি না তা স্বয়ংক্রিয়ভাবে প্রমাণিত হয়নি। তাই কোনো দাবিকে চূড়ান্তভাবে VERIFIED ধরে নেবেন না।";
+              // Phase B post-processing: the server is the backstop for the
+              // model's verdicts. VERIFIED is downgraded (no semantic check
+              // exists this round), citations are validated, and the claim
+              // status is derived from the reply itself. Nothing here can
+              // upgrade a claim to VERIFIED.
+              const downgraded = downgradeVerifiedText(citedText);
+              citedText = downgraded.text;
+              const citationCheck = validateCitations(citedText, safeResults);
+              const claimStatus = claimStatusForReply(citedText);
+              const sourceLabel = (r: TavilyResult): string => {
+                const meta = qualifiedMetaByUrl.get(r.url);
+                return meta ? sourceDisplayLabel(meta.tier, meta.kind, r.published_date) : "তারিখ অজানা";
+              };
+              citedText += "\n\nযাচাইয়ের সীমা: Rayyan যোগ্য উৎসের ডোমেইন, প্রাসঙ্গিকতা ও (কিছু ক্ষেত্রে) পূর্ণ পৃষ্ঠার প্রাসঙ্গিক অংশ পরীক্ষা করেছে; তবু প্রতিটি দাবির সত্যতা স্বয়ংক্রিয়ভাবে প্রমাণিত হয়নি। এই উত্তরের সব দাবি UNVERIFIED হিসেবে বিবেচনা করুন, যদি না মূল উৎসে সরাসরি সমর্থন দেখা যায়।";
+              if (citationCheck.invalidNumbers.length > 0 || citationCheck.unknownUrls.length > 0) {
+                citedText += `\nসতর্কতা: উত্তরে ${citationCheck.invalidNumbers.length + citationCheck.unknownUrls.length}টি citation সমস্যা পাওয়া গেছে (ভুল নম্বর বা অযোগ্য URL) — সেগুলো প্রমাণ হিসেবে গণ্য করবেন না।`;
+              }
               if (safeResults.length > 0 && !/তথ্যসূত্র|https?:\/\//.test(citedText)) {
-                const srcLines = safeResults.slice(0, 5).map((r, i) => `${i + 1}. ${r.title}\n${r.url}`);
+                const srcLines = safeResults.slice(0, 5).map((r, i) => `${i + 1}. ${r.title} (${sourceLabel(r)})\n${r.url}`);
                 citedText += `\n\nতথ্যসূত্র:\n${srcLines.join("\n")}`;
               }
               void logUsage(supabase, followUp.provider, followUp.model, "chat", followUp.pt + result.pt, followUp.ct, followUp.total + result.total, "success", null, userId, ownerLabel);
               // Also return the sources so the frontend can render them.
-              const sources = sourceAssessment.qualifiedSources.map((r) => ({ title: r.title, url: r.url }));
+              const sources = sourceAssessment.qualifiedSources.map((r) => {
+                const meta = qualifiedMetaByUrl.get(r.url);
+                return { title: r.title, url: r.url, tier: meta?.tier, kind: meta?.kind, published_date: r.published_date };
+              });
               return json({
                 reply: citedText,
                 provider: followUp.provider,
@@ -3727,6 +3770,10 @@ Deno.serve(async (req: Request) => {
                 truncated: citedTruncated,
                 web_search_performed: true,
                 source_verification_status: sourceAssessment.status,
+                claim_status: claimStatus,
+                ...(citationCheck.invalidNumbers.length > 0 || citationCheck.unknownUrls.length > 0
+                  ? { citation_problems: [...citationCheck.invalidNumbers.map((n) => `invalid citation [${n}]`), ...citationCheck.unknownUrls.map((u) => `unknown URL ${u}`)] }
+                  : {}),
                 independent_source_count: sourceAssessment.independentSourceCount,
                 sources,
                 usage: { pt: followUp.pt + result.pt, ct: followUp.ct, total: followUp.total + result.total, cost: estimateCost(followUp.model, followUp.pt + result.pt, followUp.ct) },
@@ -3738,7 +3785,11 @@ Deno.serve(async (req: Request) => {
               // The search worked but all cited-answer generation providers
               // failed or returned garbage. Return a clean Bengali message
               // with the search sources — never raw tool-call syntax.
-              const fallbackText = `ওয়েব সার্চ সফল হয়েছে কিন্তু সব AI প্রোভাইডার উত্তর তৈরি করতে ব্যর্থ হয়েছে। নিচে প্রাপ্ত সোর্সগুলো দেখুন:\n\n${sourceAssessment.qualifiedSources.map((r, i) => `${i + 1}. ${r.title}\n${r.url}`).join("\n\n")}\n\nঅনুগ্রহ করে এই লিংকগুলো থেকে নিজে তথ্য যাচাই করুন।`;
+              const fallbackText = `ওয়েব সার্চ সফল হয়েছে কিন্তু সব AI প্রোভাইডার উত্তর তৈরি করতে ব্যর্থ হয়েছে। নিচের সোর্সগুলো প্রমাণিত তথ্য নয় — প্রতিটি দাবি UNVERIFIED; অনুগ্রহ করে নিজে তথ্য যাচাই করুন।\n\n${sourceAssessment.qualifiedSources.map((r, i) => {
+                const meta = qualifiedMetaByUrl.get(r.url);
+                const label = meta ? sourceDisplayLabel(meta.tier, meta.kind, r.published_date) : "তারিখ অজানা";
+                return `${i + 1}. ${r.title} (${label})\n${r.url}`;
+              }).join("\n\n")}`;
               void logUsage(supabase, result.provider, result.model, "chat", result.pt, result.ct, result.total, "error", err.message, userId, ownerLabel);
               return json({
                 reply: fallbackText,
@@ -3747,7 +3798,10 @@ Deno.serve(async (req: Request) => {
                 web_search_performed: true,
                 source_verification_status: sourceAssessment.status,
                 independent_source_count: sourceAssessment.independentSourceCount,
-                sources: sourceAssessment.qualifiedSources.map((r) => ({ title: r.title, url: r.url })),
+                sources: sourceAssessment.qualifiedSources.map((r) => {
+                  const meta = qualifiedMetaByUrl.get(r.url);
+                  return { title: r.title, url: r.url, tier: meta?.tier, kind: meta?.kind, published_date: r.published_date };
+                }),
                 usage: { pt: result.pt, ct: result.ct, total: result.total, cost: estimateCost(result.model, result.pt, result.ct) },
               });
             }
