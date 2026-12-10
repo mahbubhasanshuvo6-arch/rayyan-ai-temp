@@ -3493,7 +3493,7 @@ Deno.serve(async (req: Request) => {
               }));
               const warning = "গবেষণার জন্য অন্তত দুটি পৃথক ও গ্রহণযোগ্য প্রাতিষ্ঠানিক/একাডেমিক উৎসের পর্যাপ্ত পাঠ্য-প্রমাণ পাওয়া যায়নি। তাই কোনো ঐতিহাসিক দাবি VERIFIED হিসেবে দিচ্ছি না। নিচের লিংকগুলো কেবল অনুসন্ধানের সূত্র—প্রমাণিত তথ্য নয়।";
               return json({
-                reply: warning + (leadSources.length ? "\\n\\nঅনুসন্ধানের সূত্র:\\n" + leadSources.map((r, i) => String(i + 1) + ". " + r.title + "\\n" + r.url).join("\\n\\n") : ""),
+                reply: warning + (leadSources.length ? "\n\nঅনুসন্ধানের সূত্র:\n" + leadSources.map((r, i) => String(i + 1) + ". " + r.title + "\n" + r.url).join("\n\n") : ""),
                 error_code: "research_evidence_insufficient",
                 web_search_performed: true,
                 source_verification_status: sourceAssessment.status,
@@ -3505,7 +3505,7 @@ Deno.serve(async (req: Request) => {
             // as evidence. This is source-diversity screening, NOT claim proof.
             const qualifiedTav = { ...tav, results: sourceAssessment.qualifiedSources };
             const researchContext = formatTavilyForModel(qualifiedTav);
-            const citationInstruction = "\\n\\nUsing ONLY the qualified WEB SEARCH RESULTS above, answer the user's original question. Follow these rules strictly:\\n1. The supplied text is a search-result excerpt, not necessarily the full page. Never claim you read the full page or document unless its full text is present.\\n2. Cite each factual claim immediately with numbered sources and the exact URLs provided. Never invent or modify URLs.\\n3. A source counts only for claims its supplied text actually supports. If the excerpt does not support a claim, mark that claim UNVERIFIED.\\n4. Two different URLs from the same publisher/domain are NOT independent sources.\\n5. Do NOT use the word VERIFIED for an individual claim merely because two domains were found. The server only checked source diversity; claim-level truth has NOT been machine-verified.\\n6. If sources conflict, describe the conflict and do not choose a side without stronger evidence.\\n7. Distinguish sourced facts from explanation. Do not fill gaps from model memory.\\n8. Reply in the user's language.";
+            const citationInstruction = "\n\nUsing ONLY the qualified WEB SEARCH RESULTS above, answer the user's original question. Follow these rules strictly:\n1. The supplied text is a search-result excerpt, not necessarily the full page. Never claim you read the full page or document unless its full text is present.\n2. Cite each factual claim immediately with numbered sources and the exact URLs provided. Never invent or modify URLs.\n3. A source counts only for claims its supplied text actually supports. If the excerpt does not support a claim, mark that claim UNVERIFIED.\n4. Two different URLs from the same publisher/domain are NOT independent sources.\n5. Do NOT use the word VERIFIED for an individual claim merely because two domains were found. The server only checked source diversity; claim-level truth has NOT been machine-verified.\n6. If sources conflict, describe the conflict and do not choose a side without stronger evidence.\n7. Distinguish sourced facts from explanation. Do not fill gaps from model memory.\n8. Reply in the user's language.";
             // Strip tool instructions from the system prompt for the follow-up
             // call. Otherwise the model sees the web_search tool instructions
             // again and re-emits a tool block instead of producing a text
@@ -3744,7 +3744,9 @@ Deno.serve(async (req: Request) => {
                 provider: result.provider,
                 model: result.model,
                 web_search_performed: true,
-                sources: filterTavilyResults(tav.results).map((r) => ({ title: r.title, url: r.url })),
+                source_verification_status: sourceAssessment.status,
+                independent_source_count: sourceAssessment.independentSourceCount,
+                sources: sourceAssessment.qualifiedSources.map((r) => ({ title: r.title, url: r.url })),
                 usage: { pt: result.pt, ct: result.ct, total: result.total, cost: estimateCost(result.model, result.pt, result.ct) },
               });
             }
