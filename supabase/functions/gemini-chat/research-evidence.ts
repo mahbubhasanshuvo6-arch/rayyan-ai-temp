@@ -238,3 +238,68 @@ export function sourceDisplayLabel(
   const dateLabel = (publishedDate ?? "").trim() ? (publishedDate as string).trim() : "তারিখ অজানা";
   return `${tierLabel} · ${kindLabel} · ${dateLabel}`;
 }
+
+// ---------- Phase B: fallback search, retry decision, size caps ----------
+
+/**
+ * Merge a fresh search result batch into the existing pool, dropping
+ * duplicates by exact URL (trimmed). First occurrence wins, order kept.
+ * Used by the fallback search loop in index.ts.
+ */
+export function mergeSearchResults<T extends { url: string }>(existing: T[], fresh: T[]): T[] {
+  const seen = new Set((existing ?? []).map((r) => (r.url ?? "").trim()));
+  const out = [...(existing ?? [])];
+  for (const r of fresh ?? []) {
+    const url = (r.url ?? "").trim();
+    if (!url || seen.has(url)) continue;
+    seen.add(url);
+    out.push(r);
+  }
+  return out;
+}
+
+/** Maximum Tavily searches for one research request (1 first + 2 fallback). */
+export const MAX_RESEARCH_SEARCHES = 3;
+
+/**
+ * Should the research flow try another (fallback) search?
+ * - Already sufficient: no.
+ * - First search returned nothing usable: no (nothing to build on — the
+ *   request fails closed instead of burning quota on blind retries).
+ * - Attempts exhausted: no.
+ * Otherwise yes.
+ */
+export function shouldRetrySearch(sufficient: boolean, foundCount: number, attempts: number, maxAttempts = MAX_RESEARCH_SEARCHES): boolean {
+  if (sufficient) return false;
+  if (foundCount <= 0) return false;
+  if (attempts >= maxAttempts) return false;
+  return true;
+}
+
+/**
+ * Hard cap for a fetched text (oversized-response protection).
+ * fetchUrlText truncates cleaned page text to maxSize through this helper;
+ * maxChars <= 0 returns "".
+ */
+export function truncateText(text: string, maxChars: number): string {
+  const limit = Math.floor(maxChars);
+  if (limit <= 0) return "";
+  return (text ?? "").slice(0, limit);
+}
+
+/**
+ * Aggregate assessResearchSources rejection reasons into counts for the
+ * fail-closed warning. Unknown reason strings are ignored (defensive).
+ */
+export function countRejectionReasons(
+  reasons: Array<{ reason: string }>,
+): Partial<Record<ResearchRejectionReason, number>> {
+  const counts: Partial<Record<ResearchRejectionReason, number>> = {};
+  for (const r of reasons ?? []) {
+    const reason = r?.reason as ResearchRejectionReason;
+    if (reason in REJECTION_LABELS) {
+      counts[reason] = (counts[reason] ?? 0) + 1;
+    }
+  }
+  return counts;
+}
