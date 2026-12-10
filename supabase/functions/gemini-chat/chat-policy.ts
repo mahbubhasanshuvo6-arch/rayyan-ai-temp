@@ -50,15 +50,25 @@ export function parseRateLimitRetrySeconds(message: string): number {
 // Only institutionally accountable or curated reference publishers count toward
 // the independent-source threshold. General blogs, aggregators, Wikipedia
 // mirrors, and user-generated platforms must not count as independent evidence.
+//
+// Phase A (Balanced mode, MD 2026-12-10): trust is TWO-TIER and the tiers
+// are shown differently, never merged.
+// - Tier A: individually vetted institutional/reference domains below.
+// - Tier B: suffix-matched institutional hosts (.gov/.edu/.ac/.mil/.int)
+//   that ALSO pass the excerpt relevance check. Tier B is weaker than Tier A.
+// A domain suffix alone never declares a source trustworthy.
 const TRUSTED_RESEARCH_DOMAINS = [
   "banglapedia.org", "muktijuddho.org", "armyupress.army.mil",
   "supremecourt.gov.bd", "museum.cu.ac.bd", "britannica.com",
   "jstor.org", "loc.gov", "archives.gov", "un.org", "unesco.org",
   "icj-cij.org", "oxfordreference.com", "cambridge.org",
+  // BBC runs two domains for the same organization (alias group "bbc");
+  // a public-service broadcaster with editorial accountability.
+  "bbc.com", "bbc.co.uk",
 ];
 const TWO_LEVEL_PUBLIC_SUFFIXES = new Set([
   "ac.bd", "edu.bd", "gov.bd", "org.bd", "com.bd",
-  "ac.uk", "edu.au", "gov.au", "com.au", "org.uk", "gov.uk",
+  "ac.uk", "co.uk", "edu.au", "gov.au", "com.au", "org.uk", "gov.uk",
   "ac.in", "edu.in", "gov.in", "co.in",
 ]);
 
@@ -71,57 +81,178 @@ function researchRegistrableDomain(hostname: string): string {
     : suffix2;
 }
 
-function isTrustedResearchHost(hostname: string): boolean {
-  const host = hostname.toLowerCase().replace(/^www\./, "").replace(/\.$/, "");
-  if (TRUSTED_RESEARCH_DOMAINS.some((domain) => host === domain || host.endsWith("." + domain))) return true;
-  if (/\.gov(?:\.[a-z]{2})?$/.test(host)) return true;
-  if (/\.edu(?:\.[a-z]{2})?$/.test(host)) return true;
-  if (/\.ac\.[a-z]{2,}$/.test(host)) return true;
-  if (/\.mil$/.test(host) || /\.int$/.test(host)) return true;
-  return false;
+/** Tier A = vetted domain; Tier B = suffix-matched only; null = untrusted. */
+export function researchTrustTier(hostname: string): "A" | "B" | null {
+  const host = (hostname ?? "").toLowerCase().replace(/^www\./, "").replace(/\.$/, "");
+  if (!host) return null;
+  if (TRUSTED_RESEARCH_DOMAINS.some((domain) => host === domain || host.endsWith("." + domain))) return "A";
+  if (/\.gov(?:\.[a-z]{2})?$/.test(host)) return "B";
+  if (/\.edu(?:\.[a-z]{2})?$/.test(host)) return "B";
+  if (/\.ac\.[a-z]{2,}$/.test(host)) return "B";
+  if (/\.mil$/.test(host) || /\.int$/.test(host)) return "B";
+  return null;
 }
 
 /**
- * Count distinct accountable publisher domains, not URLs or subdomains.
- * Search snippets are evidence leads only; this does not prove every claim.
+ * Heuristic source kind by host ("আনুমানিক শ্রেণি", not ground truth).
+ * - primary: official government / international-body / peer-reviewed research hosts.
+ * - reference: encyclopedia / reference works (secondary-tertiary, never primary).
+ * - secondary: everything else that qualifies.
  */
-export function assessResearchSources<T extends { url: string; content?: string }>(sources: T[]) {
+export function sourceKind(hostname: string): "primary" | "secondary" | "reference" {
+  const host = (hostname ?? "").toLowerCase().replace(/^www\./, "").replace(/\.$/, "");
+  if (["britannica.com", "banglapedia.org", "oxfordreference.com"].some((d) => host === d || host.endsWith("." + d))) return "reference";
+  if (/\.gov(?:\.[a-z]{2})?$/.test(host)) return "primary";
+  if (/\.mil$/.test(host)) return "primary";
+  if (["un.org", "unesco.org", "icj-cij.org", "jstor.org"].some((d) => host === d || host.endsWith("." + d))) return "primary";
+  if (/\.edu(?:\.[a-z]{2})?$/.test(host)) return "primary";
+  if (/\.ac\.[a-z]{2,}$/.test(host)) return "primary";
+  return "secondary";
+}
+
+// Same organization operating two different domains. Only add a group with
+// evidence the same organization runs both domains. Different ministries
+// under gov.bd (x.gov.bd vs y.gov.bd) are DIFFERENT publishers and are
+// never aliased; un.org vs unesco.org are different bodies and are never aliased.
+const PUBLISHER_ALIASES: Record<string, string> = {
+  "bbc.com": "bbc",
+  "bbc.co.uk": "bbc",
+};
+
+function canonicalPublisherGroup(domain: string): string {
+  return PUBLISHER_ALIASES[domain] ?? domain;
+}
+
+// Question/function words dropped before relevance matching (Bangla + English).
+// Generic words are dropped on purpose: the discriminative tokens are what
+// decide whether an excerpt is about the asked topic.
+const CONTENT_STOPWORDS = new Set([
+  "কী", "কবে", "কোন", "কত", "কে", "কারা", "কেন", "কিভাবে", "কখন", "কোথায়", "কার", "কাদের",
+  "বলো", "বলুন", "দাও", "দিন", "লিখো", "সম্পর্কে", "প্রধান", "গুলো", "গুলি", "তারিখসহ",
+  "টি", "টা", "এর", "ও", "আর", "এই", "সেই", "যা", "যে", "থেকে", "করে", "করা", "হয়", "হবে",
+  "ছিল", "আছে", "এবং", "বা", "কিন্তু", "যদি", "তাহলে", "আমাকে", "আমায়", "তুমি", "আপনি",
+  "একটা", "একটি", "সব", "অনেক", "কেমন", "কোনটি", "কোনটা", "হলো", "হয়েছে", "জানাও", "জানতে",
+  "what", "when", "which", "who", "whom", "whose", "why", "how", "where", "tell", "me",
+  "please", "the", "a", "an", "of", "in", "on", "at", "to", "for", "about", "with",
+  "from", "by", "and", "or", "is", "are", "was", "were", "did", "do", "does", "list",
+  "give", "write", "date", "dates", "year", "years", "first", "main", "events", "event",
+]);
+
+/**
+ * Content tokens of a text: lowercased letter/number tokens, length >= 3,
+ * question/function words removed. Bangla digits stay tokens (e.g. ১৯৭১).
+ */
+export function extractContentTokens(text: string): string[] {
+  return (text ?? "")
+    .toLowerCase()
+    // \p{M} (combining marks) must stay attached: Bangla vowel signs and
+    // hasant are marks, not letters — without \p{M} words split mid-syllable.
+    .split(/[^\p{L}\p{M}\p{N}]+/u)
+    .filter((t) => t.length >= 3 && !CONTENT_STOPWORDS.has(t));
+}
+
+/**
+ * Lenient relevance check: does the excerpt contain at least one content
+ * token of the query (substring match, so inflections still match)?
+ * Returns true when the query has no content tokens (cannot judge).
+ */
+export function excerptMatchesQuery(content: string, query: string): boolean {
+  const tokens = extractContentTokens(query ?? "");
+  if (tokens.length === 0) return true;
+  const hay = (content ?? "").toLowerCase();
+  return tokens.some((t) => hay.includes(t));
+}
+
+export type ResearchRejectionReason =
+  | "malformed_url"
+  | "non_https"
+  | "untrusted_host"
+  | "thin_excerpt"
+  | "irrelevant_excerpt"
+  | "duplicate_publisher";
+
+/**
+ * Count distinct accountable publishers, not URLs, subdomains, or even
+ * registrable domains (alias groups merge, e.g. bbc.com + bbc.co.uk = 1).
+ * Search snippets are evidence leads only; this does not prove every claim.
+ * When a query is passed, Tier A and Tier B excerpts must both be relevant
+ * to it; without a query the relevance check is skipped (backward compatible).
+ */
+export function assessResearchSources<T extends { url: string; content?: string }>(sources: T[], query?: string) {
   const qualifiedSources: T[] = [];
+  const qualifiedMeta: Array<{
+    url: string;
+    domain: string;
+    publisher: string;
+    tier: "A" | "B";
+    kind: "primary" | "secondary" | "reference";
+  }> = [];
   const independentDomains: string[] = [];
-  const seen = new Set<string>();
+  const independentPublishers: string[] = [];
+  const seenPublishers = new Set<string>();
   const rejectedSources: T[] = [];
+  const rejectedReasons: Array<{ url: string; reason: ResearchRejectionReason }> = [];
+  const hasQuery = typeof query === "string" && query.trim().length > 0;
+
+  const reject = (source: T, reason: ResearchRejectionReason) => {
+    rejectedSources.push(source);
+    rejectedReasons.push({ url: String((source as { url?: unknown }).url ?? ""), reason });
+  };
 
   for (const source of Array.isArray(sources) ? sources : []) {
     let parsed: URL;
     try {
       parsed = new URL(source.url);
     } catch {
-      rejectedSources.push(source);
+      reject(source, "malformed_url");
       continue;
     }
     const host = parsed.hostname.toLowerCase().replace(/^www\./, "").replace(/\.$/, "");
     const content = typeof source.content === "string" ? source.content.trim() : "";
-    if (parsed.protocol !== "https:" || !host || !isTrustedResearchHost(host) || content.length < 80) {
-      rejectedSources.push(source);
+    if (parsed.protocol !== "https:") {
+      reject(source, "non_https");
+      continue;
+    }
+    if (!host) {
+      reject(source, "malformed_url");
+      continue;
+    }
+    const tier = researchTrustTier(host);
+    if (tier === null) {
+      reject(source, "untrusted_host");
+      continue;
+    }
+    if (content.length < 80) {
+      reject(source, "thin_excerpt");
+      continue;
+    }
+    if (hasQuery && !excerptMatchesQuery(content, query as string)) {
+      reject(source, "irrelevant_excerpt");
       continue;
     }
     const domain = researchRegistrableDomain(host);
-    if (seen.has(domain)) {
-      rejectedSources.push(source);
+    const publisher = canonicalPublisherGroup(domain);
+    if (seenPublishers.has(publisher)) {
+      reject(source, "duplicate_publisher");
       continue;
     }
-    seen.add(domain);
-    independentDomains.push(domain);
+    seenPublishers.add(publisher);
+    independentPublishers.push(publisher);
+    if (!independentDomains.includes(domain)) independentDomains.push(domain);
     qualifiedSources.push(source);
+    qualifiedMeta.push({ url: source.url, domain, publisher, tier, kind: sourceKind(host) });
   }
 
   return {
     qualifiedSources,
+    qualifiedMeta,
     rejectedSources,
+    rejectedReasons,
     independentDomains,
-    independentSourceCount: independentDomains.length,
-    sufficient: independentDomains.length >= 2,
-    status: independentDomains.length >= 2
+    independentPublishers,
+    independentSourceCount: independentPublishers.length,
+    sufficient: independentPublishers.length >= 2,
+    status: independentPublishers.length >= 2
       ? "TWO_INDEPENDENT_INSTITUTIONAL_DOMAINS_FOUND_CLAIM_SUPPORT_NOT_MACHINE_VERIFIED"
       : "INSUFFICIENT_INDEPENDENT_INSTITUTIONAL_SOURCES",
   } as const;
