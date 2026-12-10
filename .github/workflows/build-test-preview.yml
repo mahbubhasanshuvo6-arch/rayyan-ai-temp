@@ -46,6 +46,14 @@ jobs:
       - name: Typecheck
         run: npm run typecheck
 
+      - name: Setup Deno
+        uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+
+      - name: Edge Functions typecheck (gemini-chat)
+        run: deno check supabase/functions/gemini-chat/index.ts
+
       - name: Chat policy and retry regression tests
         run: node --experimental-strip-types --test supabase/functions/gemini-chat/chat-policy.test.ts
       - name: Research evidence and URL safety regression tests
