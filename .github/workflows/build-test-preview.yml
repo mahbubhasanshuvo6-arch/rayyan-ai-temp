@@ -48,6 +48,8 @@ jobs:
 
       - name: Chat policy and retry regression tests
         run: node --experimental-strip-types --test supabase/functions/gemini-chat/chat-policy.test.ts
+      - name: Research evidence and URL safety regression tests
+        run: node --experimental-strip-types --test supabase/functions/gemini-chat/research-evidence.test.ts supabase/functions/gemini-chat/url-safety.test.ts
 
       - name: Agent completion regression tests
         run: node --experimental-strip-types --test supabase/functions/agent-run/completion.test.ts
