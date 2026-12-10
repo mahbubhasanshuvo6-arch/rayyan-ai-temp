@@ -47,7 +47,7 @@
 // Knowledge Base upgrade: shared + private search, document chunks, Groq injection.
 
 import { createClient } from "npm:@supabase/supabase-js@2.57.4";
-import { fallbackOutputTokens, isBlockedAdultHost, parseRateLimitRetrySeconds, shouldSearchWeb } from "./chat-policy.ts";
+import { assessResearchSources, fallbackOutputTokens, isBlockedAdultHost, parseRateLimitRetrySeconds, shouldSearchWeb } from "./chat-policy.ts";
 
 // Phase 1 (security): CORS is restricted to the app's own origins — the
 // same ALLOWED_ORIGINS list session-manager uses. CORS is never a
@@ -3483,8 +3483,29 @@ Deno.serve(async (req: Request) => {
             }
             // Build a follow-up turn: the model's tool request + the search
             // results, asking it to answer with citations.
-            const researchContext = formatTavilyForModel(tav);
-            const citationInstruction = "\n\nUsing the WEB SEARCH RESULTS above, answer the user's original question. Follow these rules strictly:\n1. Read the actual content of each source result — do not rely only on titles or snippets.\n2. Cite sources by number using the exact URLs provided. Do not invent or modify URLs.\n3. Check whether the sources genuinely support the claims you are making. If a source does not clearly support a point, do not cite it as proof.\n4. Distinguish web-sourced facts from your own explanation. Clearly mark which facts come from which source.\n5. If the sources are insufficient, contradictory, or outdated, say so explicitly and supplement with your own knowledge clearly marked as unverified.\n6. For news or current events, note the publication date if visible and do not present old information as today's news.\n7. Reply in the user's language.";
+            const safeSearchResults = filterTavilyResults(tav.results);
+            const sourceAssessment = assessResearchSources(safeSearchResults);
+            if (!sourceAssessment.sufficient) {
+              const leadSources = safeSearchResults.slice(0, 8).map((r) => ({
+                title: r.title,
+                url: r.url,
+                source_quality: "UNVERIFIED_LEAD_NOT_COUNTED_AS_INDEPENDENT_EVIDENCE",
+              }));
+              const warning = "গবেষণার জন্য অন্তত দুটি পৃথক ও গ্রহণযোগ্য প্রাতিষ্ঠানিক/একাডেমিক উৎসের পর্যাপ্ত পাঠ্য-প্রমাণ পাওয়া যায়নি। তাই কোনো ঐতিহাসিক দাবি VERIFIED হিসেবে দিচ্ছি না। নিচের লিংকগুলো কেবল অনুসন্ধানের সূত্র—প্রমাণিত তথ্য নয়।";
+              return json({
+                reply: warning + (leadSources.length ? "\\n\\nঅনুসন্ধানের সূত্র:\\n" + leadSources.map((r, i) => String(i + 1) + ". " + r.title + "\\n" + r.url).join("\\n\\n") : ""),
+                error_code: "research_evidence_insufficient",
+                web_search_performed: true,
+                source_verification_status: sourceAssessment.status,
+                independent_source_count: sourceAssessment.independentSourceCount,
+                sources: leadSources,
+              });
+            }
+            // Distinct, institutionally accountable publisher domains are passed
+            // as evidence. This is source-diversity screening, NOT claim proof.
+            const qualifiedTav = { ...tav, results: sourceAssessment.qualifiedSources };
+            const researchContext = formatTavilyForModel(qualifiedTav);
+            const citationInstruction = "\\n\\nUsing ONLY the qualified WEB SEARCH RESULTS above, answer the user's original question. Follow these rules strictly:\\n1. The supplied text is a search-result excerpt, not necessarily the full page. Never claim you read the full page or document unless its full text is present.\\n2. Cite each factual claim immediately with numbered sources and the exact URLs provided. Never invent or modify URLs.\\n3. A source counts only for claims its supplied text actually supports. If the excerpt does not support a claim, mark that claim UNVERIFIED.\\n4. Two different URLs from the same publisher/domain are NOT independent sources.\\n5. Do NOT use the word VERIFIED for an individual claim merely because two domains were found. The server only checked source diversity; claim-level truth has NOT been machine-verified.\\n6. If sources conflict, describe the conflict and do not choose a side without stronger evidence.\\n7. Distinguish sourced facts from explanation. Do not fill gaps from model memory.\\n8. Reply in the user's language.";
             // Strip tool instructions from the system prompt for the follow-up
             // call. Otherwise the model sees the web_search tool instructions
             // again and re-emits a tool block instead of producing a text
@@ -3697,13 +3718,15 @@ Deno.serve(async (req: Request) => {
               }
               void logUsage(supabase, followUp.provider, followUp.model, "chat", followUp.pt + result.pt, followUp.ct, followUp.total + result.total, "success", null, userId, ownerLabel);
               // Also return the sources so the frontend can render them.
-              const sources = filterTavilyResults(tav.results).map((r) => ({ title: r.title, url: r.url }));
+              const sources = sourceAssessment.qualifiedSources.map((r) => ({ title: r.title, url: r.url }));
               return json({
                 reply: citedText,
                 provider: followUp.provider,
                 model: followUp.model,
                 truncated: citedTruncated,
                 web_search_performed: true,
+                source_verification_status: sourceAssessment.status,
+                independent_source_count: sourceAssessment.independentSourceCount,
                 sources,
                 usage: { pt: followUp.pt + result.pt, ct: followUp.ct, total: followUp.total + result.total, cost: estimateCost(followUp.model, followUp.pt + result.pt, followUp.ct) },
                 // Fast Response System (v22): per-request performance measurement.
@@ -3714,7 +3737,7 @@ Deno.serve(async (req: Request) => {
               // The search worked but all cited-answer generation providers
               // failed or returned garbage. Return a clean Bengali message
               // with the search sources — never raw tool-call syntax.
-              const fallbackText = `ওয়েব সার্চ সফল হয়েছে কিন্তু সব AI প্রোভাইডার উত্তর তৈরি করতে ব্যর্থ হয়েছে। নিচে প্রাপ্ত সোর্সগুলো দেখুন:\n\n${filterTavilyResults(tav.results).map((r, i) => `${i + 1}. ${r.title}\n${r.url}`).join("\n\n")}\n\nঅনুগ্রহ করে এই লিংকগুলো থেকে নিজে তথ্য যাচাই করুন।`;
+              const fallbackText = `ওয়েব সার্চ সফল হয়েছে কিন্তু সব AI প্রোভাইডার উত্তর তৈরি করতে ব্যর্থ হয়েছে। নিচে প্রাপ্ত সোর্সগুলো দেখুন:\n\n${sourceAssessment.qualifiedSources.map((r, i) => `${i + 1}. ${r.title}\n${r.url}`).join("\n\n")}\n\nঅনুগ্রহ করে এই লিংকগুলো থেকে নিজে তথ্য যাচাই করুন।`;
               void logUsage(supabase, result.provider, result.model, "chat", result.pt, result.ct, result.total, "error", err.message, userId, ownerLabel);
               return json({
                 reply: fallbackText,
