@@ -3440,7 +3440,7 @@ Deno.serve(async (req: Request) => {
             // Full-page fetch is temporarily disabled: a DNS preflight followed by
             // ordinary fetch is vulnerable to DNS-rebinding/TOCTOU. Keep the
             // Tavily snippet and explicitly mark the page as not checked.
-            // A fetch failure keeps the snippet; it never fails the request.
+            // Snippet-only evidence is intentional until safe page fetching exists.
             const qualifiedMetaByUrl = new Map(sourceAssessment.qualifiedMeta.map((m) => [m.url, m]));
             const enrichedSources: TavilyResult[] = [];
             for (const r of sourceAssessment.qualifiedSources) {
