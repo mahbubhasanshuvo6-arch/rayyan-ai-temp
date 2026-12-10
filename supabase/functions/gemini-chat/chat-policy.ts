@@ -45,3 +45,84 @@ export function parseRateLimitRetrySeconds(message: string): number {
   const value = Number(seconds[1]);
   return Number.isFinite(value) && value > 0 && value <= 10 ? Math.ceil(value) : 0;
 }
+
+
+// Only institutionally accountable or curated reference publishers count toward
+// the independent-source threshold. General blogs, aggregators, Wikipedia
+// mirrors, and user-generated platforms must not count as independent evidence.
+const TRUSTED_RESEARCH_DOMAINS = [
+  "banglapedia.org", "muktijuddho.org", "armyupress.army.mil",
+  "supremecourt.gov.bd", "museum.cu.ac.bd", "britannica.com",
+  "jstor.org", "loc.gov", "archives.gov", "un.org", "unesco.org",
+  "icj-cij.org", "oxfordreference.com", "cambridge.org",
+];
+const TWO_LEVEL_PUBLIC_SUFFIXES = new Set([
+  "ac.bd", "edu.bd", "gov.bd", "org.bd", "com.bd",
+  "ac.uk", "edu.au", "gov.au", "com.au", "org.uk", "gov.uk",
+  "ac.in", "edu.in", "gov.in", "co.in",
+]);
+
+function researchRegistrableDomain(hostname: string): string {
+  const labels = hostname.toLowerCase().replace(/^www\./, "").split(".").filter(Boolean);
+  if (labels.length < 2) return hostname.toLowerCase();
+  const suffix2 = labels.slice(-2).join(".");
+  return labels.length >= 3 && TWO_LEVEL_PUBLIC_SUFFIXES.has(suffix2)
+    ? labels.slice(-3).join(".")
+    : suffix2;
+}
+
+function isTrustedResearchHost(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/^www\./, "").replace(/\.$/, "");
+  if (TRUSTED_RESEARCH_DOMAINS.some((domain) => host === domain || host.endsWith("." + domain))) return true;
+  if (/\.gov(?:\.[a-z]{2})?$/.test(host)) return true;
+  if (/\.edu(?:\.[a-z]{2})?$/.test(host)) return true;
+  if (/\.ac\.[a-z]{2,}$/.test(host)) return true;
+  if (/\.mil$/.test(host) || /\.int$/.test(host)) return true;
+  return false;
+}
+
+/**
+ * Count distinct accountable publisher domains, not URLs or subdomains.
+ * Search snippets are evidence leads only; this does not prove every claim.
+ */
+export function assessResearchSources<T extends { url: string; content?: string }>(sources: T[]) {
+  const qualifiedSources: T[] = [];
+  const independentDomains: string[] = [];
+  const seen = new Set<string>();
+  const rejectedSources: T[] = [];
+
+  for (const source of Array.isArray(sources) ? sources : []) {
+    let parsed: URL;
+    try {
+      parsed = new URL(source.url);
+    } catch {
+      rejectedSources.push(source);
+      continue;
+    }
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, "").replace(/\.$/, "");
+    const content = typeof source.content === "string" ? source.content.trim() : "";
+    if (parsed.protocol !== "https:" || !host || !isTrustedResearchHost(host) || content.length < 80) {
+      rejectedSources.push(source);
+      continue;
+    }
+    const domain = researchRegistrableDomain(host);
+    if (seen.has(domain)) {
+      rejectedSources.push(source);
+      continue;
+    }
+    seen.add(domain);
+    independentDomains.push(domain);
+    qualifiedSources.push(source);
+  }
+
+  return {
+    qualifiedSources,
+    rejectedSources,
+    independentDomains,
+    independentSourceCount: independentDomains.length,
+    sufficient: independentDomains.length >= 2,
+    status: independentDomains.length >= 2
+      ? "TWO_INDEPENDENT_INSTITUTIONAL_DOMAINS_FOUND_CLAIM_SUPPORT_NOT_MACHINE_VERIFIED"
+      : "INSUFFICIENT_INDEPENDENT_INSTITUTIONAL_SOURCES",
+  } as const;
+}
