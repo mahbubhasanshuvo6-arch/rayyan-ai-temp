@@ -3501,6 +3501,7 @@ Deno.serve(async (req: Request) => {
               const groqFollowModel = s.fallback_model || "qwen/qwen3.8-27b";
               const followProviders: Array<{
                 name: string;
+                model: string;
                 call: () => Promise<ProviderResult>;
               }> = [];
 
@@ -3511,11 +3512,13 @@ Deno.serve(async (req: Request) => {
               // sources with a clear message instead of waiting on Gemini.
               // Groq follow-up (messages-based).
               if (GROQ_KEY) {
+                const followModel = result.provider === "groq" ? result.model : groqFollowModel;
                 followProviders.push({
                   name: "groq",
+                  model: followModel,
                   call: async () =>
                     callGroq(
-                      result.provider === "groq" ? result.model : groqFollowModel,
+                      followModel,
                       followSystem + researchContext + citationInstruction,
                       [...history, { role: "user", content: enrichedMessage }],
                       s.temperature,
@@ -3533,6 +3536,7 @@ Deno.serve(async (req: Request) => {
                 if (otherModel !== result.model) {
                   followProviders.push({
                     name: "groq-alt",
+                    model: otherModel,
                     call: async () =>
                       callGroq(
                         otherModel,
@@ -3548,6 +3552,7 @@ Deno.serve(async (req: Request) => {
               if (OPENROUTER_KEY) {
                 followProviders.push({
                   name: "openrouter",
+                  model: "openrouter/free",
                   call: async () =>
                     callOpenRouter(
                       "openrouter/free",
@@ -3560,11 +3565,13 @@ Deno.serve(async (req: Request) => {
               }
               // Ollama Cloud follow-up.
               if (OLLAMA_KEY) {
+                const ollamaFollowModel = result.provider === "ollama" ? result.model : "deepseek-v4.1-flash";
                 followProviders.push({
                   name: "ollama",
+                  model: ollamaFollowModel,
                   call: async () =>
                     callOllama(
-                      result.provider === "ollama" ? result.model : "deepseek-v4.1-flash",
+                      ollamaFollowModel,
                       followSystem + researchContext + citationInstruction,
                       [...history, { role: "user", content: enrichedMessage }],
                       s.temperature,
@@ -3584,7 +3591,27 @@ Deno.serve(async (req: Request) => {
               const followErrors: string[] = [];
               for (const fp of followProviders) {
                 try {
-                  const candidate = await fp.call();
+                  let candidate: ProviderResult;
+                  try {
+                    candidate = await fp.call();
+                  } catch (firstError) {
+                    const first = firstError as Error & { status?: number };
+                    const retrySeconds = first.status === 429 && fp.name.startsWith("groq")
+                      ? parseRateLimitRetrySeconds(first.message)
+                      : 0;
+                    if (retrySeconds > 0) {
+                      console.warn("[gemini-chat] research_followup_retry", JSON.stringify({
+                        provider: fp.name,
+                        model: fp.model,
+                        status: first.status,
+                        retry_after_seconds: retrySeconds,
+                      }));
+                      await sleep(retrySeconds * 1000);
+                      candidate = await fp.call();
+                    } else {
+                      throw firstError;
+                    }
+                  }
                   // Check for garbage, tool-call syntax, or Bengali corruption.
                   if (!isGarbageResponse(candidate)) {
                     const cleaned = stripToolBlock(candidate.text);
@@ -3594,9 +3621,26 @@ Deno.serve(async (req: Request) => {
                     }
                   }
                   followErrors.push(`${fp.name}: garbage or empty response`);
+                  console.warn("[gemini-chat] research_followup_provider_failure", JSON.stringify({
+                    provider: fp.name,
+                    model: fp.model,
+                    status: candidate.finishReason === "error" ? 502 : 0,
+                    error: "garbage_or_empty_response",
+                  }));
                 } catch (fe) {
                   const ferr = fe as Error & { status?: number };
-                  followErrors.push(`${fp.name}: ${ferr.message}`);
+                  const safeMessage = (ferr.message || "unknown provider error")
+                    .replace(/Bearer\\s+\\S+/gi, "Bearer [redacted]")
+                    .replace(/(?:gsk_[A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9_-]{8,})/g, "[redacted]")
+                    .replace(/\\s+/g, " ")
+                    .slice(0, 240);
+                  followErrors.push(`${fp.name}: ${safeMessage}`);
+                  console.warn("[gemini-chat] research_followup_provider_failure", JSON.stringify({
+                    provider: fp.name,
+                    model: fp.model,
+                    status: ferr.status ?? 0,
+                    error: safeMessage,
+                  }));
                 }
               }
 
