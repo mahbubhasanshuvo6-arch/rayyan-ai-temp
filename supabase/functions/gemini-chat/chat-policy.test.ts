@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  assessResearchSources,
   fallbackOutputTokens,
   parseRateLimitRetrySeconds,
   isBlockedAdultHost,
@@ -45,4 +46,49 @@ test("rate-limit retry delay accepts short windows and rejects long or malformed
 
 test("historical and research questions are routed to the hard-answer budget", () => {
   assert.equal(shouldSearchWeb("১৯৭১ সালের মুক্তিযুদ্ধের প্রধান ঘটনাগুলো তারিখসহ বলো।"), true);
+});
+
+
+const sourceText = "This institutional source provides a substantive historical account with dates, names, context, and documentary references. ".repeat(2);
+
+test("research evidence requires two distinct trusted publisher domains with substantive excerpts", () => {
+  const assessment = assessResearchSources([
+    { title: "Banglapedia", url: "https://en.banglapedia.org/article", content: sourceText },
+    { title: "University archive", url: "https://museum.cu.ac.bd/archive", content: sourceText },
+  ]);
+  assert.equal(assessment.sufficient, true);
+  assert.equal(assessment.independentSourceCount, 2);
+  assert.deepEqual(assessment.independentDomains.sort(), ["banglapedia.org", "cu.ac.bd"]);
+});
+
+test("multiple URLs and subdomains from one publisher count as one source", () => {
+  const assessment = assessResearchSources([
+    { url: "https://www.banglapedia.org/a", content: sourceText },
+    { url: "https://en.banglapedia.org/b", content: sourceText },
+  ]);
+  assert.equal(assessment.independentSourceCount, 1);
+  assert.equal(assessment.sufficient, false);
+});
+
+test("Wikipedia mirrors, general blogs, and aggregators do not count as independent evidence", () => {
+  const assessment = assessResearchSources([
+    { url: "https://en.wikipedia.org/wiki/Operation_Searchlight", content: sourceText },
+    { url: "https://en-academic.com/dic.nsf/enwiki/947310", content: sourceText },
+    { url: "https://en.dharmapedia.net/wiki/Operation_Searchlight", content: sourceText },
+    { url: "https://vocal.media/history/example", content: sourceText },
+  ]);
+  assert.equal(assessment.independentSourceCount, 0);
+  assert.equal(assessment.sufficient, false);
+});
+
+test("untrusted protocols, malformed URLs, and thin snippets are rejected", () => {
+  const assessment = assessResearchSources([
+    { url: "http://archives.gov/page", content: sourceText },
+    { url: "https://archives.gov/short", content: "Too short." },
+    { url: "not a url", content: sourceText },
+    { url: "https://archives.gov/valid", content: sourceText },
+  ]);
+  assert.equal(assessment.independentSourceCount, 1);
+  assert.equal(assessment.qualifiedSources.length, 1);
+  assert.equal(assessment.sufficient, false);
 });
