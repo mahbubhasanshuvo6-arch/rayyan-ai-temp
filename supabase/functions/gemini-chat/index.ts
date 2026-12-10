@@ -49,7 +49,8 @@
 import { createClient, type SupabaseClient } from "npm:@supabase/supabase-js@2.57.4";
 import { assessResearchSources, fallbackOutputTokens, isBlockedAdultHost, parseRateLimitRetrySeconds, researchTrustTier, shouldSearchWeb, sourceKind } from "./chat-policy.ts";
 import { buildFallbackQueries, buildInsufficientWarning, claimStatusForReply, countRejectionReasons, downgradeVerifiedText, extractRelevantPassage, mergeSearchResults, shouldRetrySearch, sourceDisplayLabel, truncateText, validateCitations } from "./research-evidence.ts";
-import { assertResolvesToPublicAddress, fetchUrlText, isPublicIPv4, isPublicIPv6, isPublicUrl } from "./url-safety.ts";
+// Direct outbound page fetching is intentionally disabled until DNS pinning or a
+// trusted outbound proxy is implemented. Tavily search-result snippets remain enabled.
 
 // Review (2026-12-10): the service-role client created in the handler is
 // SupabaseClient<any, "public", "public", any, any>, but the generic-default
@@ -1672,10 +1673,10 @@ function stripToolBlock(text: string): string {
   return text.replace(TOOL_RE, "").trim();
 }
 
-// URL fetching (SSRF-guarded) lives in url-safety.ts (fetchUrlText /
-// assertResolvesToPublicAddress, Review 2026-12-10) so the DNS, redirect and
-// timeout rules are mock-testable without live network. Call sites pass the
-// Deno resolver: { resolveDns: (h, t) => Deno.resolveDns(h, t) }.
+// Direct URL fetching is disabled in this Preview build. DNS preflight alone
+// cannot prevent DNS-rebinding/TOCTOU because ordinary fetch may resolve again.
+// Re-enable only after requests are pinned to the validated IP or sent through
+// a trusted outbound proxy. Tavily search snippets are unaffected.
 // ---------- Tavily web search (Phase 2) ----------
 // Free-tier search API (1000 searches/month). Returns titled results with
 // URLs and short content snippets, which the model can cite in its answer.
@@ -3436,10 +3437,9 @@ Deno.serve(async (req: Request) => {
             }
             // Distinct, institutionally accountable publisher domains are passed
             // as evidence. This is source-diversity screening, NOT claim proof.
-            // Phase B: fetch the full page for the top 2 qualified sources
-            // and replace the Tavily snippet with the relevant passage —
-            // within the same per-source budget in formatTavilyForModel
-            // (see the Research evidence limits block there).
+            // Full-page fetch is temporarily disabled: a DNS preflight followed by
+            // ordinary fetch is vulnerable to DNS-rebinding/TOCTOU. Keep the
+            // Tavily snippet and explicitly mark the page as not checked.
             // A fetch failure keeps the snippet; it never fails the request.
             const qualifiedMetaByUrl = new Map(sourceAssessment.qualifiedMeta.map((m) => [m.url, m]));
             const enrichedSources: TavilyResult[] = [];
@@ -3451,13 +3451,9 @@ Deno.serve(async (req: Request) => {
                 sourceKind: meta?.kind,
                 pageChecked: false,
               };
-              if (enrichedSources.length < 2) {
-                const fetched = await fetchUrlText(r.url, 20000, { resolveDns: (h, t) => Deno.resolveDns(h, t) });
-                if (fetched.ok && fetched.text.trim()) {
-                  enriched.content = extractRelevantPassage(fetched.text, message, 1500);
-                  enriched.pageChecked = true;
-                }
-              }
+              // Deliberately do not fetch r.url here. The source remains a
+              // search-result excerpt and pageChecked stays false until a
+              // connection-pinned fetch implementation is available.
               enrichedSources.push(enriched);
             }
             const qualifiedTav = { ...tav, results: enrichedSources };
@@ -3746,12 +3742,11 @@ Deno.serve(async (req: Request) => {
             } else if (!shouldSearchWeb(message)) {
               toolResult = { ok: false, result: "Web fetch suppressed: this request does not require live research. Answer directly without browsing." };
             } else {
-              const f = await fetchUrlText(url, 20000, { resolveDns: (h, t) => Deno.resolveDns(h, t) });
+              // Direct URL fetch is fail-closed until DNS pinning / a trusted
+              // outbound proxy is implemented and verified.
               toolResult = {
-                ok: f.ok,
-                result: f.ok
-                  ? `Fetched ${f.finalUrl}:\n${f.text}`
-                  : f.text,
+                ok: false,
+                result: "Direct webpage fetching is temporarily disabled for security. Use web_search with a search query; only search-result excerpts are available.",
               };
             }
           }
