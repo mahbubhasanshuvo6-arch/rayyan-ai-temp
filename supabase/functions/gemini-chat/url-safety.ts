@@ -105,6 +105,9 @@ export interface FetchLikeResponse {
   url: string;
   headers: { get(name: string): string | null };
   text: () => Promise<string>;
+  /** Streaming body (real fetch Responses always have one; null = empty body).
+   *  Absent only in test doubles that predate streaming. */
+  body?: ReadableStream<Uint8Array> | null;
 }
 
 /** Minimal fetch shape. Production: the global fetch. Tests pass a mock. */
@@ -124,6 +127,49 @@ export interface FetchUrlTextResult {
   text: string;
   status: number;
   finalUrl: string;
+}
+
+/**
+ * Read a fetch response body with a REAL streaming byte cap (MEDIUM-01).
+ * Chunks are accumulated one at a time and reading STOPS as soon as the cap
+ * is reached — the reader is cancelled, so an oversized response is never
+ * fully buffered in memory. Calling res.text() and truncating afterwards
+ * does not do this: the whole body would already be in RAM.
+ * - body present (production Deno fetch): stream via getReader().
+ * - body null (empty response): "".
+ * - body absent (old test doubles only): fall back to text() + truncate.
+ * The byte cap is an upper bound; the existing char-level truncateText
+ * still applies afterwards (multi-byte text may yield fewer chars).
+ */
+export async function readBoundedText(res: FetchLikeResponse, maxBytes: number): Promise<string> {
+  const limit = Math.max(0, Math.floor(maxBytes));
+  if (res.body === null) return "";
+  if (res.body) {
+    const reader = res.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || value.length === 0) continue;
+        const remaining = limit - total;
+        if (remaining <= 0) break;
+        const take = value.slice(0, remaining);
+        chunks.push(take);
+        total += take.length;
+        if (total >= limit) break;
+      }
+    } finally {
+      // Cancel so the peer stops sending bytes we will never read.
+      try { await reader.cancel(); } catch { /* already closed */ }
+    }
+    const merged = new Uint8Array(total);
+    let off = 0;
+    for (const c of chunks) { merged.set(c, off); off += c.length; }
+    return new TextDecoder().decode(merged);
+  }
+  return truncateText(await res.text(), limit);
 }
 
 export async function fetchUrlText(url: string, maxSize = 20000, deps: FetchUrlTextDeps): Promise<FetchUrlTextResult> {
@@ -172,7 +218,8 @@ export async function fetchUrlText(url: string, maxSize = 20000, deps: FetchUrlT
     if (!ctype.includes("text") && !ctype.includes("json") && !ctype.includes("xml") && !ctype.includes("html")) {
       return { ok: false, text: "Blocked: non-text content type.", status: 0, finalUrl };
     }
-    const raw = await res.text();
+    // MEDIUM-01: stream with a byte cap — never hold the whole body.
+    const raw = await readBoundedText(res, maxSize);
     // Very light HTML stripping if it looks like HTML.
     let cleaned = raw;
     if (ctype.includes("html") || /^\s*<!doctype html/i.test(raw) || /<html/i.test(raw)) {

@@ -13,6 +13,7 @@ import {
   isPublicIPv4,
   isPublicIPv6,
   isPublicUrl,
+  readBoundedText,
   type DnsResolver,
   type FetchLike,
   type FetchLikeResponse,
@@ -160,7 +161,22 @@ describe("fetchUrlText — mock fetch and resolver (no live network)", () => {
   const publicResolver: DnsResolver = async (_h, t) => (t === "A" ? ["93.184.216.34"] : []);
   const privateResolver: DnsResolver = async (_h, t) => (t === "A" ? ["10.0.0.5"] : []);
 
-  function mockResponse(body: string, opts: { status?: number; url?: string; contentType?: string } = {}): FetchLikeResponse {
+  // Streaming body for the mock response, so fetchUrlText exercises the
+  // same bounded-reader path as a real fetch Response (MEDIUM-01).
+  function streamBody(text: string, chunkSize = 256): ReadableStream<Uint8Array> {
+    const bytes = new TextEncoder().encode(text);
+    let offset = 0;
+    return new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (offset >= bytes.length) { controller.close(); return; }
+        const end = Math.min(bytes.length, offset + chunkSize);
+        controller.enqueue(bytes.slice(offset, end));
+        offset = end;
+      },
+    });
+  }
+
+  function mockResponse(body: string, opts: { status?: number; url?: string; contentType?: string; stream?: ReadableStream<Uint8Array> } = {}): FetchLikeResponse {
     const status = opts.status ?? 200;
     return {
       ok: status >= 200 && status < 300,
@@ -168,6 +184,7 @@ describe("fetchUrlText — mock fetch and resolver (no live network)", () => {
       url: opts.url ?? "https://example.com/page",
       headers: new Headers({ "content-type": opts.contentType ?? "text/html" }),
       text: async () => body,
+      body: opts.stream ?? streamBody(body),
     };
   }
 
@@ -304,5 +321,73 @@ describe("fetchUrlText — mock fetch and resolver (no live network)", () => {
     assert.equal(r.ok, true);
     assert.match(r.text, /Hello world/);
     assert.doesNotMatch(r.text, /evil\(\)/);
+  });
+
+  it("caps an oversized stream at the byte limit without reading it fully (MEDIUM-01)", async () => {
+    // A 100 KB stream in 1 KB chunks; the cap is 100 bytes. The reader must
+    // stop after the first chunk instead of buffering all 100 KB.
+    let pulls = 0;
+    const totalChunks = 100;
+    const bigStream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        pulls++;
+        controller.enqueue(new Uint8Array(1024).fill(0x78)); // "x"
+        if (pulls >= totalChunks) controller.close();
+      },
+    });
+    const fetchImpl: FetchLike = async () => mockResponse("", { contentType: "text/plain", stream: bigStream });
+    const r = await fetchUrlText("https://example.com/big", 100, { resolveDns: publicResolver, fetchImpl });
+    assert.equal(r.ok, true);
+    assert.equal(r.text.length, 100);
+    assert.ok(pulls <= 2, `expected early stop, but the stream was pulled ${pulls} times`);
+  });
+
+  it("falls back to text() when the response has no stream body", async () => {
+    const noBody: FetchLikeResponse = {
+      ok: true,
+      status: 200,
+      url: "https://example.com/page",
+      headers: new Headers({ "content-type": "text/plain" }),
+      text: async () => "fallback body",
+    };
+    const fetchImpl: FetchLike = async () => noBody;
+    const r = await fetchUrlText("https://example.com/page", 20000, { resolveDns: publicResolver, fetchImpl });
+    assert.equal(r.ok, true);
+    assert.equal(r.text, "fallback body");
+  });
+});
+
+describe("readBoundedText — streaming byte cap (MEDIUM-01)", () => {
+  function resWithStream(text: string, chunkSize = 256): FetchLikeResponse {
+    const bytes = new TextEncoder().encode(text);
+    let offset = 0;
+    return {
+      ok: true,
+      status: 200,
+      url: "https://example.com/",
+      headers: new Headers({ "content-type": "text/plain" }),
+      text: async () => text,
+      body: new ReadableStream<Uint8Array>({
+        pull(controller) {
+          if (offset >= bytes.length) { controller.close(); return; }
+          const end = Math.min(bytes.length, offset + chunkSize);
+          controller.enqueue(bytes.slice(offset, end));
+          offset = end;
+        },
+      }),
+    };
+  }
+
+  it("returns the whole body when it fits under the cap", async () => {
+    assert.equal(await readBoundedText(resWithStream("hello world"), 100), "hello world");
+  });
+
+  it("stops at the byte cap for an oversized body", async () => {
+    assert.equal(await readBoundedText(resWithStream("x".repeat(1000)), 100), "x".repeat(100));
+  });
+
+  it("returns empty text for a null body", async () => {
+    const res: FetchLikeResponse = { ...resWithStream("x"), body: null };
+    assert.equal(await readBoundedText(res, 100), "");
   });
 });

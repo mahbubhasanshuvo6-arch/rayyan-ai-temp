@@ -28,6 +28,24 @@ export interface EvidenceSource {
 }
 
 /**
+ * Number of qualified sources the model actually sees. formatTavilyForModel
+ * (index.ts) shows only the top N results, numbered [1]..[N]. Citation
+ * validation must use exactly this window (MEDIUM-02): a [n] the model was
+ * never shown is NOT a valid citation, even when source n exists in the
+ * full qualified list. Keep this in sync with formatTavilyForModel.
+ */
+export const MODEL_VISIBLE_SOURCES = 3;
+
+/**
+ * The sources the model was actually shown: the first MODEL_VISIBLE_SOURCES
+ * qualified sources, in the same order formatTavilyForModel numbers them.
+ * Pass ONLY this slice to validateCitations / findUnsupportedCitations.
+ */
+export function modelVisibleSources<T extends EvidenceSource>(sources: T[]): T[] {
+  return (sources ?? []).slice(0, MODEL_VISIBLE_SOURCES);
+}
+
+/**
  * Replace any whole-word VERIFIED verdict with UNVERIFIED.
  * The model is instructed never to write VERIFIED; this is the server-side
  * backstop for the case it does anyway. Only the English token is replaced
@@ -122,6 +140,41 @@ export function passageSupportsClaim(claim: string, sourceContent: string): bool
   if (tokens.length === 0) return true;
   const hay = (sourceContent ?? "").toLowerCase();
   return tokens.some((t) => hay.includes(t));
+}
+
+/**
+ * NEGATIVE control only (MEDIUM-03): for each citation [n] that
+ * validateCitations accepts, check the sentence(s) carrying it against the
+ * passage the model was shown for source n (its snippet). Returns the
+ * numbers whose carrying sentence shares NO checkable token with that
+ * passage — that citation is unsupported (possible misattribution or a
+ * claim the excerpt does not back).
+ * - A number returned here is a WARNING only. It never proves a claim and
+ *   never upgrades anything to VERIFIED. VERIFIED does not exist in this
+ *   round; a clean result proves nothing either.
+ * - Citations validateCitations already rejects ([n] beyond the shown
+ *   sources, unknown URLs) are not re-checked here — they are already
+ *   flagged by validateCitations.
+ * - Sentences with no checkable tokens abstain (passageSupportsClaim
+ *   returns true for them), so thin procedural sentences are not flagged.
+ */
+export function findUnsupportedCitations(reply: string, sources: EvidenceSource[]): number[] {
+  const input = reply ?? "";
+  const check = validateCitations(input, sources);
+  if (check.validNumbers.length === 0) return [];
+  // Split the reply into claim units: Bangla dari, newlines, sentence ends.
+  const units = input.split(/(?:[।!?]+\s*|\.\s+|\n+)/).map((u) => u.trim()).filter(Boolean);
+  const out: number[] = [];
+  for (const n of check.validNumbers) {
+    const passage = sources[n - 1]?.content ?? "";
+    let unsupported = false;
+    for (const unit of units) {
+      if (!unit.includes(`[${n}]`)) continue;
+      if (!passageSupportsClaim(unit, passage)) { unsupported = true; break; }
+    }
+    if (unsupported) out.push(n);
+  }
+  return out;
 }
 
 /**
@@ -264,14 +317,17 @@ export const MAX_RESEARCH_SEARCHES = 3;
 /**
  * Should the research flow try another (fallback) search?
  * - Already sufficient: no.
- * - First search returned nothing usable: no (nothing to build on — the
- *   request fails closed instead of burning quota on blind retries).
- * - Attempts exhausted: no.
- * Otherwise yes.
+ * - Attempts exhausted (max 3 Tavily searches per request): no.
+ * - Otherwise yes — INCLUDING when the first search returned zero results
+ *   or every result was discarded (MEDIUM-04). A keyword-variant fallback
+ *   query is the safe response to an empty first search: the variants are
+ *   derived from the user's own message (keywords, year-first), not blind
+ *   repeats, and the total stays within MAX_RESEARCH_SEARCHES and the
+ *   existing quota. If the fallbacks also find nothing, the request still
+ *   fails closed with the insufficient-evidence warning.
  */
-export function shouldRetrySearch(sufficient: boolean, foundCount: number, attempts: number, maxAttempts = MAX_RESEARCH_SEARCHES): boolean {
+export function shouldRetrySearch(sufficient: boolean, attempts: number, maxAttempts = MAX_RESEARCH_SEARCHES): boolean {
   if (sufficient) return false;
-  if (foundCount <= 0) return false;
   if (attempts >= maxAttempts) return false;
   return true;
 }

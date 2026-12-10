@@ -48,7 +48,7 @@
 
 import { createClient, type SupabaseClient } from "npm:@supabase/supabase-js@2.57.4";
 import { assessResearchSources, fallbackOutputTokens, isBlockedAdultHost, parseRateLimitRetrySeconds, researchTrustTier, shouldSearchWeb, sourceKind } from "./chat-policy.ts";
-import { buildFallbackQueries, buildInsufficientWarning, claimStatusForReply, countRejectionReasons, downgradeVerifiedText, mergeSearchResults, shouldRetrySearch, sourceDisplayLabel, truncateText, validateCitations } from "./research-evidence.ts";
+import { buildFallbackQueries, buildInsufficientWarning, claimStatusForReply, countRejectionReasons, downgradeVerifiedText, findUnsupportedCitations, mergeSearchResults, MODEL_VISIBLE_SOURCES, modelVisibleSources, shouldRetrySearch, sourceDisplayLabel, truncateText, validateCitations } from "./research-evidence.ts";
 // Direct outbound page fetching is intentionally disabled until DNS pinning or a
 // trusted outbound proxy is implemented. Tavily search-result snippets remain enabled.
 
@@ -1837,8 +1837,9 @@ function formatTavilyForModel(tav: TavilyResponse): string {
     return `Web search returned no usable results${tav.error ? ` (${tav.error})` : ""}. Answer from your own knowledge and clearly tell the user you could not verify with a live search.`;
   }
   // Research evidence limits (Review 2026-12-10 — do not overstate these):
-  // - Model context: top 3 results, 800 chars each (see limits.md). The
-  //   frontend still receives all 5 sources in the `sources` field.
+  // - Model context: top MODEL_VISIBLE_SOURCES results, 800 chars each
+  //   (see limits.md). The frontend still receives all 5 sources in the
+  //   `sources` field — but the model only ever sees the top 3.
   // - Page fetch: only the top 2 qualified sources; the relevant passage is
   //   capped at 1500 chars, then the same 800-char slice applies here.
   // - Fallback search: at most 3 Tavily searches per request.
@@ -1848,7 +1849,7 @@ function formatTavilyForModel(tav: TavilyResponse): string {
   //   never prove one). No claim is ever VERIFIED by the server — the model
   //   is instructed to mark claims UNVERIFIED unless directly supported, and
   //   post-processing downgrades any VERIFIED to UNVERIFIED.
-  const lines = tav.results.slice(0, 3).map((r, i) => {
+  const lines = tav.results.slice(0, MODEL_VISIBLE_SOURCES).map((r, i) => {
     // Phase B: tell the model the trust tier/kind/date and whether the
     // text is a relevant passage from the full page or only a snippet.
     const label = r.trustTier
@@ -3388,12 +3389,15 @@ Deno.serve(async (req: Request) => {
             // results, asking it to answer with citations.
             // Phase B: the relevance check now receives the user's message,
             // and a fallback search runs when the first results are not
-            // enough (max 3 searches total, only when results exist).
+            // enough (max 3 searches total). MEDIUM-04: the fallback also
+            // runs when the first search returned zero results or every
+            // result was discarded — a keyword-variant query is the safe
+            // response to an empty first search.
             let searchAttempts = 1;
             let allSearchResults = filterTavilyResults(tav.results);
             let sourceAssessment = assessResearchSources(allSearchResults, message);
             for (const fallbackQuery of buildFallbackQueries(message)) {
-              if (!shouldRetrySearch(sourceAssessment.sufficient, allSearchResults.length, searchAttempts)) break;
+              if (!shouldRetrySearch(sourceAssessment.sufficient, searchAttempts)) break;
               searchAttempts += 1;
               const depth = searchAttempts >= 3 ? "advanced" : "basic";
               const ftav = await tavilySearch(fallbackQuery, 8, depth);
@@ -3665,6 +3669,12 @@ Deno.serve(async (req: Request) => {
               // never reach a user-visible reply (tavilySearch already
               // filters; this is defense in depth).
               const safeResults = sourceAssessment.qualifiedSources;
+              // MEDIUM-02: the model was shown only the first
+              // MODEL_VISIBLE_SOURCES qualified sources (formatTavilyForModel
+              // numbers them [1]..[3]). Validate citations against exactly
+              // that window — a [n] the model never saw is invalid even
+              // when source n exists in the full qualified list.
+              const modelVisible = modelVisibleSources(safeResults);
               // Phase B post-processing: the server is the backstop for the
               // model's verdicts. VERIFIED is downgraded (no semantic check
               // exists this round), citations are validated, and the claim
@@ -3672,7 +3682,12 @@ Deno.serve(async (req: Request) => {
               // upgrade a claim to VERIFIED.
               const downgraded = downgradeVerifiedText(citedText);
               citedText = downgraded.text;
-              const citationCheck = validateCitations(citedText, safeResults);
+              const citationCheck = validateCitations(citedText, modelVisible);
+              // MEDIUM-03: negative control only. Flags citations whose
+              // carrying sentence shares no checkable token with the shown
+              // passage. This only ADDS warnings; it never proves a claim
+              // and never upgrades anything to VERIFIED.
+              const unsupportedCitations = findUnsupportedCitations(citedText, modelVisible);
               const claimStatus = claimStatusForReply(citedText);
               const sourceLabel = (r: TavilyResult): string => {
                 const meta = qualifiedMetaByUrl.get(r.url);
@@ -3681,6 +3696,9 @@ Deno.serve(async (req: Request) => {
               citedText += "\n\nযাচাইয়ের সীমা: Rayyan যোগ্য উৎসের ডোমেইন, প্রাসঙ্গিকতা ও (কিছু ক্ষেত্রে) পূর্ণ পৃষ্ঠার প্রাসঙ্গিক অংশ পরীক্ষা করেছে; তবু প্রতিটি দাবির সত্যতা স্বয়ংক্রিয়ভাবে প্রমাণিত হয়নি। এই উত্তরের সব দাবি UNVERIFIED হিসেবে বিবেচনা করুন, যদি না মূল উৎসে সরাসরি সমর্থন দেখা যায়।";
               if (citationCheck.invalidNumbers.length > 0 || citationCheck.unknownUrls.length > 0) {
                 citedText += `\nসতর্কতা: উত্তরে ${citationCheck.invalidNumbers.length + citationCheck.unknownUrls.length}টি citation সমস্যা পাওয়া গেছে (ভুল নম্বর বা অযোগ্য URL) — সেগুলো প্রমাণ হিসেবে গণ্য করবেন না।`;
+              }
+              if (unsupportedCitations.length > 0) {
+                citedText += `\nসতর্কতা: [${unsupportedCitations.join(", ")}] নম্বরের citation-এর দাবি সংশ্লিষ্ট উৎসের excerpt-এ সমর্থন পায়নি — সেগুলো প্রমাণ হিসেবে গণ্য করবেন না।`;
               }
               if (safeResults.length > 0 && !/তথ্যসূত্র|https?:\/\//.test(citedText)) {
                 const srcLines = safeResults.slice(0, 5).map((r, i) => `${i + 1}. ${r.title} (${sourceLabel(r)})\n${r.url}`);
@@ -3700,8 +3718,8 @@ Deno.serve(async (req: Request) => {
                 web_search_performed: true,
                 source_verification_status: sourceAssessment.status,
                 claim_status: claimStatus,
-                ...(citationCheck.invalidNumbers.length > 0 || citationCheck.unknownUrls.length > 0
-                  ? { citation_problems: [...citationCheck.invalidNumbers.map((n) => `invalid citation [${n}]`), ...citationCheck.unknownUrls.map((u) => `unknown URL ${u}`)] }
+                ...(citationCheck.invalidNumbers.length > 0 || citationCheck.unknownUrls.length > 0 || unsupportedCitations.length > 0
+                  ? { citation_problems: [...citationCheck.invalidNumbers.map((n) => `invalid citation [${n}]`), ...citationCheck.unknownUrls.map((u) => `unknown URL ${u}`), ...unsupportedCitations.map((n) => `unsupported citation [${n}]`)] }
                   : {}),
                 independent_source_count: sourceAssessment.independentSourceCount,
                 sources,

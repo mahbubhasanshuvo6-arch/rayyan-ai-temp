@@ -7,7 +7,10 @@ import {
   countRejectionReasons,
   downgradeVerifiedText,
   extractRelevantPassage,
+  findUnsupportedCitations,
+  MODEL_VISIBLE_SOURCES,
   mergeSearchResults,
+  modelVisibleSources,
   passageSupportsClaim,
   shouldRetrySearch,
   sourceDisplayLabel,
@@ -164,13 +167,14 @@ test("fallback search merges batches and drops duplicate URLs", () => {
   assert.deepEqual(mergeSearchResults(first, []), first);
 });
 
-test("retry decision: only when results exist, not sufficient, attempts remain", () => {
-  assert.equal(shouldRetrySearch(false, 5, 1), true);
-  assert.equal(shouldRetrySearch(false, 5, 2), true);
-  assert.equal(shouldRetrySearch(false, 5, 3), false); // attempts exhausted
-  assert.equal(shouldRetrySearch(false, 0, 1), false); // nothing to build on
-  assert.equal(shouldRetrySearch(true, 5, 1), false); // already sufficient
-  assert.equal(shouldRetrySearch(false, 5, 1, 1), false); // maxAttempts = 1
+test("retry decision: also on zero results, never when sufficient or exhausted (MEDIUM-04)", () => {
+  assert.equal(shouldRetrySearch(false, 1), true);
+  assert.equal(shouldRetrySearch(false, 2), true);
+  assert.equal(shouldRetrySearch(false, 3), false); // attempts exhausted (max 3)
+  assert.equal(shouldRetrySearch(true, 1), false); // already sufficient
+  assert.equal(shouldRetrySearch(false, 1, 1), false); // maxAttempts = 1
+  // Zero first-search results still retries: a keyword-variant fallback is
+  // the safe response to an empty first search, within the 3-search cap.
 });
 
 test("oversized responses are hard-capped by truncateText", () => {
@@ -251,4 +255,51 @@ test("insufficient warning without rejection reasons omits that line", () => {
   });
   assert.ok(warning.includes("0টি উৎস"));
   assert.ok(!warning.includes("বাতিলের কারণ"));
+});
+
+test("citation validation accepts only the sources the model was shown (MEDIUM-02)", () => {
+  const five = [1, 2, 3, 4, 5].map((n) => ({
+    url: `https://example.edu/s${n}`,
+    content: `Source ${n} text about the Liberation War of 1971 with enough content to qualify as an excerpt for testing purposes.`,
+  }));
+  assert.equal(MODEL_VISIBLE_SOURCES, 3);
+  const visible = modelVisibleSources(five);
+  assert.equal(visible.length, 3);
+  assert.deepEqual(visible.map((s) => s.url), [
+    "https://example.edu/s1",
+    "https://example.edu/s2",
+    "https://example.edu/s3",
+  ]);
+  // [3] is shown to the model: valid. [4] exists in the full list but was
+  // never shown: invalid when validated against the visible window.
+  assert.deepEqual(validateCitations("As stated [3].", visible).validNumbers, [3]);
+  const bad = validateCitations("As stated [4].", visible);
+  assert.deepEqual(bad.invalidNumbers, [4]);
+  assert.equal(bad.valid, false);
+});
+
+test("unsupported citations are flagged by the negative control only (MEDIUM-03)", () => {
+  const shown = [
+    { url: "https://en.banglapedia.org/a", content: "১৯৭১ সালের ২৫ মার্চ অপারেশন সার্চলাইট শুরু হয়। মুক্তিযুদ্ধের প্রধান ঘটনাগুলো নিয়ে এই নিবন্ধে বিস্তারিত আলোচনা আছে।" },
+    { url: "https://museum.cu.ac.bd/b", content: "The museum archive documents the Liberation War of 1971 with dates, photographs, and official records." },
+  ];
+  // Supported: the sentence shares checkable tokens with the shown passage.
+  assert.deepEqual(
+    findUnsupportedCitations("১৯৭১ সালের ২৫ মার্চ অপারেশন সার্চলাইট শুরু হয় [1]।", shown),
+    [],
+  );
+  // Unsupported: every checkable token is absent from the shown passage.
+  assert.deepEqual(
+    findUnsupportedCitations("Cricket World Cup final match report [1]।", shown),
+    [1],
+  );
+  // Thin sentence with no checkable tokens abstains — not flagged.
+  assert.deepEqual(findUnsupportedCitations("It is so [1].", shown), []);
+  // A number validateCitations already rejects is not re-checked here.
+  assert.deepEqual(findUnsupportedCitations("As stated [3].", shown), []);
+  // Mixed reply: only the unsupported citation is returned.
+  assert.deepEqual(
+    findUnsupportedCitations("১৯৭১ সালের ২৫ মার্চ অপারেশন সার্চলাইট শুরু হয় [1]। Cricket World Cup final match report [2]।", shown),
+    [2],
+  );
 });
