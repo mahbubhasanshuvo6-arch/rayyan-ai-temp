@@ -5,13 +5,28 @@ const EXPLICIT_RESEARCH_PATTERN = /(?:ওয়েবে খুঁজে|ইন�
 const SPECIFIC_FACT_PATTERN = /(?:ইতিহাস|ঐতিহাসিক|কবে|কোন সালে|কত সালে|কে (?:প্রথম|প্রতিষ্ঠা|আবিষ্কার)|কারা (?:প্রতিষ্ঠা|আবিষ্কার)|জন্মসাল|মৃত্যুসাল|ঘটনার তারিখ|নির্বাচন(?:ের)?(?: ফলাফল)?|ফলাফল|মুক্তিযুদ্ধ|chronology|historical|history|what year|which year|who (?:founded|invented|discovered|was the first)|date of|when did)/i;
 const CREATIVE_PATTERN = /(?:গল্প লিখ|একটা গল্প|ছোট গল্প|কল্পকাহিনি|কবিতা লিখ|ছড়া লিখ|উপন্যাসের অংশ|write (?:me )?(?:a |an )?(?:story|poem|fiction)|creative writing|make up a story)/i;
 
+// Phase 1 factuality fix (2026-12-11): national-symbol and scientific-name
+// questions must trigger research. Incident: "বাংলাদেশের জাতীয় মাছ কী?"
+// returned false, so no Tavily search ran and Groq 20b hallucinated মাহি
+// (Mahseer) as the national fish, then fabricated institutions (BDMA).
+// Correct answer: ইলিশ. A false positive only costs streaming (the reply
+// arrives whole instead of incrementally); a false negative is answered
+// from training data with no verification.
+// - Bangla symbol list: জাতীয় + মাছ/ফল/পশু/ফুল/পাখি/গাছ/বৃক্ষ/খেলা/সংগীত/
+//   পোশাক/ভাষা/মুদ্রা/প্রতীক, with or without a question word.
+// - Bangla general form: জাতীয় <word> কী/কি/কোনটি/কোনটা (the lookahead keeps
+//   কি from matching inside কিন্তু/কীর্তি; \b does not work after Bangla).
+// - Scientific name: বৈজ্ঞানিক নাম / scientific name.
+// - English: national <symbol>, "what's/which is the national <word>".
+const NATIONAL_FACT_PATTERN = /(?:জাতীয়\s*(?:মাছ|ফল|পশু|ফুল|পাখি|গাছ|বৃক্ষ|খেলা|সংগীত|সঙ্গীত|পোশাক|ভাষা|মুদ্রা|প্রতীক)|জাতীয়\s+\S+\s*(?:কী|কি|কোনটি|কোনটা)(?![\u0980-\u09FF])|বৈজ্ঞানিক\s+নাম|national\s+(?:fish|fruit|animal|flower|bird|tree|sport|anthem|dress|language|currency|symbol|emblem)|(?:what(?:'s| is)|which is) the national\s+\w+|scientific\s+name)/i;
+
 /** True only when live lookup is explicitly requested or materially needed. */
 export function shouldSearchWeb(message: string): boolean {
   const value = (message ?? "").trim();
   if (!value) return false;
   if (EXPLICIT_RESEARCH_PATTERN.test(value)) return true;
   if (CREATIVE_PATTERN.test(value)) return false;
-  if (LIVE_INFO_PATTERN.test(value) || SPECIFIC_FACT_PATTERN.test(value)) return true;
+  if (LIVE_INFO_PATTERN.test(value) || SPECIFIC_FACT_PATTERN.test(value) || NATIONAL_FACT_PATTERN.test(value)) return true;
   return false;
 }
 
