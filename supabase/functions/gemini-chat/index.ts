@@ -48,7 +48,7 @@
 
 import { createClient, type SupabaseClient } from "npm:@supabase/supabase-js@2.57.4";
 import { assessResearchSources, fallbackOutputTokens, isBlockedAdultHost, parseRateLimitRetrySeconds, researchTrustTier, shouldSearchWeb, sourceKind } from "./chat-policy.ts";
-import { buildFallbackQueries, buildInsufficientWarning, checkPlainAnswerFactuality, claimStatusForReply, countRejectionReasons, downgradeVerifiedText, findUnsupportedCitations, mergeSearchResults, MODEL_VISIBLE_SOURCES, modelVisibleSources, shouldRetrySearch, sourceDisplayLabel, truncateText, validateCitations } from "./research-evidence.ts";
+import { buildFallbackQueries, buildInsufficientWarning, checkPlainAnswerFactuality, checkRiverClaims, claimStatusForReply, countRejectionReasons, downgradeVerifiedText, findUnsupportedCitations, mapClaimEvidence, mergeSearchResults, MODEL_VISIBLE_SOURCES, modelVisibleSources, shouldRetrySearch, sourceDisplayLabel, truncateText, validateCitations } from "./research-evidence.ts";
 // Direct outbound page fetching is intentionally disabled until DNS pinning or a
 // trusted outbound proxy is implemented. Tavily search-result snippets remain enabled.
 
@@ -3715,6 +3715,16 @@ Deno.serve(async (req: Request) => {
               if (unsupportedCitations.length > 0) {
                 citedText += `\nসতর্কতা: [${unsupportedCitations.join(", ")}] নম্বরের citation-এর দাবি সংশ্লিষ্ট উৎসের excerpt-এ সমর্থন পায়নি — সেগুলো প্রমাণ হিসেবে গণ্য করবেন না।`;
               }
+              // Phase 3A (L3 + L4): the research reply gets the same guards
+              // as the plain paths. The model may cite an institution or a
+              // river that no shown source supports; flag it with a
+              // disclosure warning (never blocks, never verifies). The
+              // source-to-claim evidence mapping is kept for the response.
+              const researchGuard = checkPlainAnswerFactuality(citedText, modelVisible);
+              if (researchGuard.warning) citedText += researchGuard.warning;
+              const riverCheck = checkRiverClaims(citedText, modelVisible);
+              if (riverCheck.warning) citedText += riverCheck.warning;
+              const claimEvidence = mapClaimEvidence(citedText, modelVisible);
               if (safeResults.length > 0 && !/তথ্যসূত্র|https?:\/\//.test(citedText)) {
                 const srcLines = safeResults.slice(0, 5).map((r, i) => `${i + 1}. ${r.title} (${sourceLabel(r)})\n${r.url}`);
                 citedText += `\n\nতথ্যসূত্র:\n${srcLines.join("\n")}`;
@@ -3723,7 +3733,7 @@ Deno.serve(async (req: Request) => {
               // Also return the sources so the frontend can render them.
               const sources = sourceAssessment.qualifiedSources.map((r) => {
                 const meta = qualifiedMetaByUrl.get(r.url);
-                return { title: r.title, url: r.url, tier: meta?.tier, kind: meta?.kind, published_date: r.published_date };
+                return { title: r.title, url: r.url, tier: meta?.tier, kind: meta?.kind, published_date: r.published_date, https_upgraded: meta?.httpsUpgraded ?? false };
               });
               return json({
                 reply: citedText,
@@ -3733,6 +3743,9 @@ Deno.serve(async (req: Request) => {
                 web_search_performed: true,
                 source_verification_status: sourceAssessment.status,
                 claim_status: claimStatus,
+                factuality_flags: researchGuard.flags,
+                river_flags: riverCheck.flags,
+                claim_evidence: claimEvidence.map((c) => ({ claim: c.claim.slice(0, 200), supporting_sources: c.supportingSources })),
                 ...(citationCheck.invalidNumbers.length > 0 || citationCheck.unknownUrls.length > 0 || unsupportedCitations.length > 0
                   ? { citation_problems: [...citationCheck.invalidNumbers.map((n) => `invalid citation [${n}]`), ...citationCheck.unknownUrls.map((u) => `unknown URL ${u}`), ...unsupportedCitations.map((n) => `unsupported citation [${n}]`)] }
                   : {}),

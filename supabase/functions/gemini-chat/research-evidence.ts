@@ -239,6 +239,7 @@ const REJECTION_LABELS: Record<ResearchRejectionReason, string> = {
   thin_excerpt: "অপর্যাপ্ত excerpt (৮০ অক্ষরের কম)",
   irrelevant_excerpt: "প্রশ্নের সঙ্গে অপ্রাসঙ্গিক excerpt",
   duplicate_publisher: "একই publisher-এর পুনরাবৃত্তি",
+  duplicate_source: "একই উৎসের পুনরাবৃত্ত URL/DOI/শিরোনাম",
 };
 
 export interface InsufficientWarningInput {
@@ -734,4 +735,141 @@ export function checkPlainAnswerFactuality(
     unique.map((f) => `- ${f.detail}`).join("\n") +
     "\nযাচাই না করে এগুলো সত্য হিসেবে গ্রহণ করবেন না।";
   return { flags: unique, warning };
+}
+
+// ---------- Phase 3A source-to-claim evidence mapping + river check ----------
+// L4 requires every fact to carry its own evidence: a claim is only as good
+// as the source passages that actually mention it. These helpers are
+// negative controls only (like the rest of this module): they can FAIL a
+// claim (no supporting passage) or flag an unevidenced river name, but they
+// never upgrade anything to VERIFIED — keyword/token overlap is not proof.
+
+export interface ClaimEvidence {
+  /** One claim unit (sentence) of the reply. */
+  claim: string;
+  /** 1-based indices of the shown sources whose passage shares a checkable
+   *  token with the claim. Empty means NO shown source backs this claim. */
+  supportingSources: number[];
+}
+
+/**
+ * Map every claim unit of a reply to the shown sources that mention it.
+ * A claim with an empty supportingSources list is unevidenced — the reply
+ * states something no provided source backs. Sentences with no checkable
+ * tokens also map to [] (they cannot be judged, so they are not counted
+ * as supported). This mapping is kept (not just computed) so the caller
+ * can return it with the reply.
+ */
+export function mapClaimEvidence(reply: string, sources: EvidenceSource[]): ClaimEvidence[] {
+  const input = reply ?? "";
+  const units = input.split(/(?:[।!?]+\s*|\.\s+|\n+)/).map((u) => u.trim()).filter(Boolean);
+  return units.map((claim) => {
+    const supportingSources: number[] = [];
+    for (let i = 0; i < (sources ?? []).length; i++) {
+      if (passageSupportsClaim(claim, sources[i]?.content ?? "")) supportingSources.push(i + 1);
+    }
+    return { claim, supportingSources };
+  });
+}
+
+/** Words that are not river names (demonstratives, articles, quantifiers). */
+const NON_RIVER_WORDS = new Set([
+  "এই", "সেই", "ওই", "একটি", "একটা", "কোনো", "সব", "প্রধান", "বড়", "ছোট",
+  "the", "a", "an", "this", "that", "these", "those", "some", "every", "main",
+]);
+
+/**
+ * Find river names mentioned in a reply, word by word:
+ *  - Bangla: the word before "নদী" / "নদীপথ" / "নদীতে" (e.g. "মেঘনা নদী",
+ *    "কাবুল নদীপথ"). A word that merely CONTAINS "নদী" (e.g. "উপনদী",
+ *    tributary) is not a river name and is skipped.
+ *  - English: the capitalised word before "River"/"river" (e.g. "Meghna River").
+ * Returns deduped names. A name is only a name — whether it is true for the
+ * claim is decided by checkRiverClaims against the sources.
+ */
+export function extractRiverMentions(reply: string): string[] {
+  const found: string[] = [];
+  const words = (reply ?? "").split(/[\s,;:."'()[\]{}<>।!?…]+/).filter(Boolean);
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i];
+    const isBanglaRiverWord = /^নদী/.test(w);
+    const isEnglishRiverWord = /^rivers?$/i.test(w) && i > 0 && /^[A-Z]/.test(words[i - 1]);
+    if (!isBanglaRiverWord && !isEnglishRiverWord) continue;
+    const name = words[i - 1];
+    if (!name || NON_RIVER_WORDS.has(name.toLowerCase())) continue;
+    // Bangla: the name must be a Bangla word; English: a capitalised word.
+    if (isBanglaRiverWord && !/^[\u0980-\u09FF]{2,}$/.test(name)) continue;
+    if (isEnglishRiverWord && !/^[A-Z][a-z]{2,}$/.test(name)) continue;
+    if (!found.includes(name)) found.push(name);
+  }
+  return found;
+}
+
+export interface RiverClaimFlag {
+  river: string;
+  detail: string;
+}
+
+export interface RiverCheckResult {
+  flags: RiverClaimFlag[];
+  /** Bangla disclosure to append to the reply, or null when nothing flagged. */
+  warning: string | null;
+}
+
+/**
+ * L4 river check: every river name in the reply must appear in at least one
+ * shown source (url/title/content, case-insensitive substring — Bangla river
+ * names inflect, e.g. "কাবুলে" contains "কাবুল"). A river mentioned in NO
+ * source is flagged as UNVERIFIED — this is what stops an irrelevant river
+ * (e.g. Kabul) being presented as a hilsa migration route without evidence.
+ * A river that IS in a source is not flagged (presence is not proof, only
+ * the absence is flagged — fail-closed, like the rest of this module).
+ *
+ * Script aliases: a Bangla river name must match a Latin-script source and
+ * vice versa (Tavily snippets are often in English while the reply is in
+ * Bangla). A small explicit alias table for the rivers relevant to hilsa
+ * covers this; a river with no alias entry matches only by its own spelling.
+ */
+const RIVER_NAME_ALIASES: Record<string, string[]> = {
+  "মেঘনা": ["meghna"],
+  "meghna": ["মেঘনা"],
+  "পদ্মা": ["padma"],
+  "padma": ["পদ্মা"],
+  "যমুনা": ["jamuna"],
+  "jamuna": ["যমুনা"],
+  "টেন্টুলিয়া": ["tentulia"],
+  "tentulia": ["টেন্টুলিয়া"],
+  "কাবুল": ["kabul"],
+  "kabul": ["কাবুল"],
+  "গঙ্গা": ["ganges", "ganga"],
+  "ganges": ["গঙ্গা"],
+  "ganga": ["গঙ্গা"],
+  "ব্রহ্মপুত্র": ["brahmaputra"],
+  "brahmaputra": ["ব্রহ্মপুত্র"],
+  "সুরমা": ["surma"],
+  "surma": ["সুরমা"],
+  "কুশিয়ারা": ["kushiyara"],
+  "kushiyara": ["কুশিয়ারা"],
+};
+
+export function checkRiverClaims(reply: string, sources: EvidenceSource[]): RiverCheckResult {
+  const haystack = (sources ?? [])
+    .map((s) => `${s.url ?? ""} ${s.title ?? ""} ${s.content ?? ""}`)
+    .join("\n")
+    .toLowerCase();
+  const flags: RiverClaimFlag[] = [];
+  for (const river of extractRiverMentions(reply ?? "")) {
+    const spellings = [river.toLowerCase(), ...(RIVER_NAME_ALIASES[river.toLowerCase()] ?? [])];
+    if (spellings.some((sp) => haystack.includes(sp.toLowerCase()))) continue;
+    flags.push({
+      river,
+      detail: `‘${river}’ নদীর উল্লেখ কোনো প্রদত্ত উৎসে পাওয়া যায়নি — এই দাবিটি যাচাই করা হয়নি।`,
+    });
+  }
+  if (flags.length === 0) return { flags: [], warning: null };
+  const warning =
+    "\n\nসতর্কতা: এই উত্তরে নদী সম্পর্কে নিচের দাবিগুলো যাচাই করা হয়নি:\n" +
+    flags.map((f) => `- ${f.detail}`).join("\n") +
+    "\nযাচাই না করে এগুলো সত্য হিসেবে গ্রহণ করবেন না।";
+  return { flags, warning };
 }
