@@ -82,11 +82,46 @@ export interface CitationValidation {
   valid: boolean;
 }
 
+/**
+ * Normalise a citation URL for validation and display (Phase 3B, F4).
+ * The model often glues prose punctuation onto a URL ("...Hilsa।" — a
+ * Bangla danda). Strip trailing punctuation before comparing with the
+ * qualified sources, and keep the cleaned URL for citation output:
+ *  - Bangla danda "।" / double danda "॥", comma, period, semicolon,
+ *    colon, exclamation, question mark, quotes, closing braces/brackets.
+ *  - A trailing ")" is stripped ONLY when it has no matching "(" in the
+ *    URL, so Wikipedia disambiguation URLs ("Hilsa_(fish)") survive.
+ * A valid path, query string or fragment is never touched.
+ */
+export function normaliseCitationUrl(url: string): string {
+  const TRAILING_PUNCT = "।॥,.;:!?\"'\"\"''`»«}";
+  let u = (url ?? "").trim();
+  while (u.length > 0) {
+    const last = u[u.length - 1];
+    if (TRAILING_PUNCT.includes(last)) {
+      u = u.slice(0, -1);
+      continue;
+    }
+    if (last === ")") {
+      const open = (u.match(/\(/g) ?? []).length;
+      const close = (u.match(/\)/g) ?? []).length;
+      if (close > open) {
+        u = u.slice(0, -1);
+        continue;
+      }
+    }
+    break;
+  }
+  return u;
+}
+
 function extractUrls(text: string): string[] {
   const found: string[] = [];
-  for (const m of (text ?? "").matchAll(/https?:\/\/[^\s)"'\]>]+/g)) {
-    // Strip trailing prose punctuation the model may have glued onto a URL.
-    found.push(m[0].replace(/[.,;:!?]+$/, ""));
+  // "।"/"॥" never occur inside a real URL, so they end the match; "(" and
+  // ")" are allowed so balanced-paren URLs survive — a trailing unmatched
+  // ")" is stripped by normaliseCitationUrl.
+  for (const m of (text ?? "").matchAll(/https?:\/\/[^\s"'<>\]।॥]+/g)) {
+    found.push(normaliseCitationUrl(m[0]));
   }
   return found;
 }
@@ -230,6 +265,154 @@ export function buildFallbackQueries(message: string): string[] {
     if (variant2 !== variant1) out.push(variant2);
   }
   return out.slice(0, 2);
+}
+
+// ---------- Phase 3B (F2): bilingual search-query building ----------
+// Live L1/L2 failure (2026-12-11): the first search used the raw Bangla
+// question and the fallbacks were Bangla keywords, so Tavily returned only
+// Wikipedia/Facebook/blogs — no .gov.bd / academic / DOI source. English
+// queries rank English institutional sources (proven by the live P1 probe:
+// an English question returned apps.barc.gov.bd + en.banglapedia.org).
+// These helpers are PURE (no Tavily calls) and unit-testable. The fallback
+// loop in index.ts runs at most 2 fallback queries, so buildSearchQueries
+// returns at most 2: [english, hinted] for a translatable Bangla message,
+// otherwise the existing keyword fallbacks. Qualification and independence
+// rules (Phase 3A) are UNCHANGED — these queries only change what Tavily
+// is asked, never what counts as a source.
+
+/** Bangla phrase -> English (applied before single-word mapping). */
+const BN_EN_PHRASES: Array<[RegExp, string]> = [
+  [/বৈজ্ঞানিক\s+নাম/g, "scientific name"],
+  [/জাতীয়\s+মাছ/g, "national fish"],
+  [/প্রজনন\s+ঋতু/g, "breeding season"],
+  [/জাতীয়\s+ফল/g, "national fruit"],
+  [/জাতীয়\s+পশু/g, "national animal"],
+  [/জাতীয়\s+ফুল/g, "national flower"],
+  [/জাতীয়\s+পাখি/g, "national bird"],
+  [/জাতীয়\s+খেলা/g, "national sport"],
+  [/জাতীয়\s+সংগীত/g, "national anthem"],
+  [/খাদ্যাভ্যাস/g, "food habits"],
+  [/জীবনচক্র/g, "life cycle"],
+  [/শ্রেণিবিন্যাস/g, "taxonomy"],
+  [/মুক্তিযুদ্ধ/g, "Liberation War"],
+];
+
+/** Bangla token (stemmed) -> English. */
+const BN_EN_TERMS: Record<string, string> = {
+  "ইলিশ": "Hilsa",
+  "মাছ": "fish",
+  "মাহি": "Mahseer",
+  "জাতীয়": "national",
+  "প্রজনন": "breeding",
+  "আবাসস্থল": "habitat",
+  "বাসস্থান": "habitat",
+  "বিস্তৃতি": "distribution",
+  "বিস্তার": "distribution",
+  "মাইগ্রেশন": "migration",
+  "নদী": "river",
+  "নদীপথ": "river",
+  "আচরণ": "behaviour",
+  "বাস্তুতন্ত্র": "ecosystem",
+  "বাংলাদেশ": "Bangladesh",
+  "ইতিহাস": "history",
+  "ফল": "fruit",
+  "পশু": "animal",
+  "ফুল": "flower",
+  "পাখি": "bird",
+  "গাছ": "tree",
+  "বৃক্ষ": "tree",
+  "খেলা": "sport",
+  "সংগীত": "anthem",
+  "সঙ্গীত": "anthem",
+  "ভাষা": "language",
+  "মুদ্রা": "currency",
+  "মৎস্য": "fisheries",
+  "গবেষণা": "research",
+  "সরকারি": "government",
+  "মন্ত্রণালয়": "ministry",
+  "অধিদপ্তর": "department",
+  "বিশ্ববিদ্যালয়": "university",
+  "ইনস্টিটিউট": "institute",
+  "ঋতু": "season",
+  "পোশাক": "dress",
+  "প্রতীক": "symbol",
+  "ডিম": "egg",
+  "খাদ্য": "diet",
+};
+
+/** Known entity -> scientific name, appended as a ranking boost. */
+const ENTITY_SCIENTIFIC_NAMES: Record<string, string> = {
+  "Hilsa": "Tenualosa ilisha",
+  "Mahseer": "Tor putitora",
+};
+
+/** Strip common Bangla inflections before dictionary lookup. */
+function stemBanglaSearchToken(token: string): string {
+  let s = token ?? "";
+  for (const suf of ["গুলো", "গুলি", "ের", "এর", "কে", "তে", "য়", "টা", "টি"]) {
+    if (s.length > 3 && s.endsWith(suf)) {
+      s = s.slice(0, -suf.length);
+      break;
+    }
+  }
+  return s;
+}
+
+/**
+ * Translate a Bangla message's content terms to an English search query.
+ * Phrase replacements first, then per-token mapping (Bangla tokens are
+ * stemmed; Latin tokens pass through; untranslatable Bangla tokens are
+ * dropped — an English query with Bangla words ranks worse). Returns ""
+ * when the message has no Bangla script or fewer than 2 usable terms.
+ */
+export function translateSearchTerms(message: string): string {
+  let text = (message ?? "").toLowerCase();
+  if (!/[\u0980-\u09FF]/.test(text)) return "";
+  for (const [re, en] of BN_EN_PHRASES) text = text.replace(re, ` ${en} `);
+  const out: string[] = [];
+  for (const token of extractContentTokens(text)) {
+    if (/^[a-z][a-z0-9-]*$/.test(token)) {
+      if (!out.includes(token)) out.push(token);
+      continue;
+    }
+    const stem = stemBanglaSearchToken(token);
+    const en = BN_EN_TERMS[stem] ?? BN_EN_TERMS[token];
+    if (en) {
+      for (const w of en.split(" ")) if (!out.includes(w)) out.push(w);
+    }
+  }
+  for (const [entity, sci] of Object.entries(ENTITY_SCIENTIFIC_NAMES)) {
+    if (out.includes(entity)) {
+      for (const w of sci.split(" ")) if (!out.includes(w)) out.push(w);
+    }
+  }
+  return out.length >= 2 ? out.join(" ") : "";
+}
+
+/** Source-hint terms for a topic that needs institutional sources. */
+function sourceHintsFor(englishQuery: string, message: string): string | null {
+  const hay = `${message} ${englishQuery}`.toLowerCase();
+  if (/(ইলিশ|মাছ|মৎস্য|\bhilsa\b|\bfish\b|\bfisheries\b)/.test(hay)) return "fisheries research gov.bd DOI";
+  if (/(মুক্তিযুদ্ধ|ইতিহাস|\bliberation\b|\bhistory\b|1971)/.test(hay)) return "history archives government";
+  if (/(বৈজ্ঞানিক|\bscientific\b|\btaxonomy\b|\bspecies\b)/.test(hay)) return "research university DOI";
+  return null;
+}
+
+/**
+ * Ordered fallback queries for the research loop (at most 2 — the loop's
+ * budget is 1 first search + 2 fallbacks). For a translatable Bangla
+ * message: [English query, English query + source hints]. Otherwise the
+ * existing keyword fallbacks (buildFallbackQueries) are used unchanged.
+ * Never claims a source was found — the caller still fails closed when
+ * the results do not qualify.
+ */
+export function buildSearchQueries(message: string): string[] {
+  const english = translateSearchTerms(message);
+  if (english) {
+    const hints = sourceHintsFor(english, message);
+    return hints ? [english, `${english} ${hints}`] : [english];
+  }
+  return buildFallbackQueries(message);
 }
 
 const REJECTION_LABELS: Record<ResearchRejectionReason, string> = {
@@ -552,6 +735,46 @@ function cleanInstitutionName(raw: string): string {
   return cut.join(" ").replace(/[.,;:'"]+$/g, "").trim();
 }
 
+/** Institution-indicating words (Bangla + English). A claimed subject must
+ *  contain one of these (or a known acronym / known institution name) to
+ *  count as an institution attribution. Phase 3B (F3): without this check
+ *  ANY "X অনুযায়ী" subject was treated as an institution — including
+ *  ordinary phrases like "আপনার পরিস্থিতি ও পছন্দ" (live false positive,
+ *  2026-12-11, invalid-L2 attempt). Fabricated attributions still match:
+ *  "কৃষি মন্ত্রণালয়" (মন্ত্রণালয়), "Bangladesh Fish and Deer Research
+ *  Institute (BDMA)" (Institute + acronym), "BFRI" (acronym). */
+const INSTITUTION_INDICATOR_WORDS = [
+  "মন্ত্রণালয়", "অধিদপ্তর", "ইনস্টিটিউট", "বিশ্ববিদ্যালয়", "দপ্তর",
+  "বিভাগ", "কমিশন", "বোর্ড", "সংস্থা", "কেন্দ্র", "গবেষণা", "একাডেমি",
+  "পরিষদ", "ফাউন্ডেশন", "দৈনিক", "পত্রিকা", "কণ্ঠ", "সংবাদ", "আদালত",
+  "সচিবালয়", "কর্তৃপক্ষ", "জাদুঘর", "ব্যাংক", "মন্ত্রীসভা",
+  "institute", "ministry", "department", "university", "commission",
+  "board", "agency", "centre", "center", "research", "academy", "council",
+  "foundation", "court", "newspaper", "daily", "press", "museum", "library",
+  "hospital", "bank", "authority", "secretariat", "association", "society",
+];
+
+/** Institution names with no indicator word in the name. */
+const KNOWN_INSTITUTION_NAMES = ["জাতিসংঘ", "বিশ্বব্যাংক", "united nations", "world bank"];
+
+/**
+ * Does a claimed subject look like an institution (not ordinary language)?
+ * True when it contains an institution-indicating word, a known institution
+ * name, or a known-acronym token (2+ uppercase Latin letters: BFRI, BDMA).
+ * Known limitation: a bare transliterated newspaper name with no indicator
+ * ("Kaler Kantho reported") is not recognised — only its Bangla form
+ * ("কালের কণ্ঠ", via "কণ্ঠ"/"দৈনিক") is.
+ */
+export function looksLikeInstitution(name: string): boolean {
+  const lower = (name ?? "").toLowerCase();
+  if (INSTITUTION_INDICATOR_WORDS.some((w) => lower.includes(w.toLowerCase()))) return true;
+  if (KNOWN_INSTITUTION_NAMES.some((n) => lower.includes(n.toLowerCase()))) return true;
+  for (const token of (name ?? "").split(/[\s,;:"'()[\]{}<>]+/).filter(Boolean)) {
+    if (/^[A-Z]{2,}$/.test(token)) return true;
+  }
+  return false;
+}
+
 /** Add one claim. The name is kept whole on purpose: splitting on " ও " /
  *  " and " would also split real names that contain those words
  *  ("Bangladesh Fish and Deer Research Institute", "মৎস্য ও প্রাণিসম্পদ
@@ -564,7 +787,10 @@ function pushClaim(
   snippet: string,
 ): void {
   const cleaned = cleanInstitutionName(institution);
-  if (cleaned.length >= 2) claims.push({ institution: cleaned, verb, snippet });
+  // Phase 3B (F3): only institution-looking subjects become claims.
+  // Ordinary language ("আপনার পরিস্থিতি ও পছন্দ অনুযায়ী") is not an
+  // institution attribution and must not be flagged.
+  if (cleaned.length >= 2 && looksLikeInstitution(cleaned)) claims.push({ institution: cleaned, verb, snippet });
 }
 
 /**

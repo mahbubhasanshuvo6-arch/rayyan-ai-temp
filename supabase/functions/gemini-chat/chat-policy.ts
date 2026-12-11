@@ -1,9 +1,37 @@
 // Deterministic chat policy helpers shared by the Edge Function and tests.
 
-const LIVE_INFO_PATTERN = /(?:আজ|আজকে|আজকের|এখন|এখনকার|সাম্প্রতিক|সর্বশেষ|খবর|সংবাদ|লাইভ|বর্তমান|এই মুহূর্তে|এই সপ্তাহে|এই মাসে|গতকাল|আপডেট|হালনাগাদ|আবহাওয়া|দাম|মূল্য|২০২[৬৭])|\b(?:today|latest|current|recent|news|breaking|live|update|this week|this month|weather|price|202[67])\b/i;
 const EXPLICIT_RESEARCH_PATTERN = /(?:ওয়েবে খুঁজে|ইন্টারনেটে খুঁজে|সার্চ কর|সূত্র দাও|তথ্যসূত্র|যাচাই কর|ফ্যাক্ট.?চেক|গবেষণা কর|search (?:the )?web|look up|find sources|cite sources|fact.?check|research this)/i;
 const SPECIFIC_FACT_PATTERN = /(?:ইতিহাস|ঐতিহাসিক|কবে|কোন সালে|কত সালে|কে (?:প্রথম|প্রতিষ্ঠা|আবিষ্কার)|কারা (?:প্রতিষ্ঠা|আবিষ্কার)|জন্মসাল|মৃত্যুসাল|ঘটনার তারিখ|নির্বাচন(?:ের)?(?: ফলাফল)?|ফলাফল|মুক্তিযুদ্ধ|chronology|historical|history|what year|which year|who (?:founded|invented|discovered|was the first)|date of|when did)/i;
-const CREATIVE_PATTERN = /(?:গল্প লিখ|একটা গল্প|ছোট গল্প|কল্পকাহিনি|কবিতা লিখ|ছড়া লিখ|উপন্যাসের অংশ|write (?:me )?(?:a |an )?(?:story|poem|fiction)|creative writing|make up a story)/i;
+const CREATIVE_PATTERN = /(?:গল্প লিখ|গল্প লেখ|একটা গল্প|ছোট গল্প|কল্পকাহিনি|কবিতা লিখ|কবিতা লেখ|ছড়া লিখ|ছড়া লেখ|উপন্যাসের অংশ|write (?:me )?(?:a |an )?(?:story|poem|fiction)|creative writing|make up a story)/i;
+
+// Phase 3B (F1, 2026-12-11) — live-info and factual-aspect detection.
+//
+// (a) Live info is TWO-TIER now. Strong words (news/weather/price/update)
+//     trigger on their own. Bare time words (আজ/এখন/গতকাল/...) trigger only
+//     with a question/imperative shape AND no personal pronoun — previously
+//     ANY "আজ" triggered research, so "আজ আমার মন ভালো নেই।" (casual chat)
+//     was wrongly routed to research. "আজ কী হয়েছে?" still triggers (time
+//     + question, no personal subject); "আজ আমি কেমন আছি?" does not.
+// (b) Factual aspects: habitat, breeding, migration, river route, food
+//     habits, taxonomy, biological facts. Two-factor, NOT bare keywords:
+//     an aspect word AND a question/imperative shape must both be present,
+//     so casual mentions ("নদী দেখতে ভালো লাগে") do not trigger research.
+//     "খাদ্য"/"পরিবেশ" are deliberately NOT aspect words (too generic:
+//     "আজ কী খাদ্য খাবো?" is a personal question, not a research topic);
+//     "খাদ্যাভ্যাস" (food habits of a species) is.
+const LIVE_STRONG_PATTERN = /(?:সাম্প্রতিক|সর্বশেষ|খবর|সংবাদ|লাইভ|বর্তমান|আপডেট|হালনাগাদ|আবহাওয়া|দাম|মূল্য|ঘটনা|২০২[৬৭])|\b(?:latest|current|recent|news|breaking|live|update|weather|price|202[67])\b/i;
+const LIVE_TIME_PATTERN = /(?:আজ|আজকে|আজকের|এখন|এখনকার|এই মুহূর্তে|এই সপ্তাহে|এই মাসে|গতকাল|today|this week|this month)/i;
+const PERSONAL_SUBJECT_PATTERN = /(?:আমি|আমার|আমাকে|আমায়|তুমি|তোমার|তোমাকে|আপনি|আপনার|আপনাকে|\b(?:i|me|my|you|your)\b)/i;
+const FACTUAL_ASPECT_PATTERN = /(?:আবাসস্থল|বাসস্থান|বিস্তৃতি|বিস্তার|প্রজনন|প্রজননক্ষেত্র|বংশবৃদ্ধি|মাইগ্রেশন|নদীপথ|নদী|খাদ্যাভ্যাস|জীবনচক্র|শ্রেণিবিন্যাস|আচরণ|বাস্তুতন্ত্র|ডিম|habitat|breeding|migration|distribution|taxonomy|lifecycle|life cycle|food habits|behaviour|behavior|ecosystem|spawning)/i;
+const QUESTION_SHAPE_PATTERN = /(?:\?|কী|কি(?![\u0980-\u09FF])|কখন|কোথায়|কোন|কেমন|কিভাবে|কেন|বলো|বলুন|জানাও|জানতে|দাও|সম্পর্কে|নিয়ে|\b(?:what|when|where|which|how|why|tell|explain|describe|list)\b)/i;
+
+/** Live-info gate: strong words alone; time words need a question shape and no personal subject. */
+function isLiveInfo(value: string): boolean {
+  if (LIVE_STRONG_PATTERN.test(value)) return true;
+  return LIVE_TIME_PATTERN.test(value) &&
+    QUESTION_SHAPE_PATTERN.test(value) &&
+    !PERSONAL_SUBJECT_PATTERN.test(value);
+}
 
 // Phase 1 factuality fix (2026-12-11): national-symbol and scientific-name
 // questions must trigger research. Incident: "বাংলাদেশের জাতীয় মাছ কী?"
@@ -26,7 +54,9 @@ export function shouldSearchWeb(message: string): boolean {
   if (!value) return false;
   if (EXPLICIT_RESEARCH_PATTERN.test(value)) return true;
   if (CREATIVE_PATTERN.test(value)) return false;
-  if (LIVE_INFO_PATTERN.test(value) || SPECIFIC_FACT_PATTERN.test(value) || NATIONAL_FACT_PATTERN.test(value)) return true;
+  if (isLiveInfo(value) || SPECIFIC_FACT_PATTERN.test(value) || NATIONAL_FACT_PATTERN.test(value)) return true;
+  // Phase 3B (F1): factual-aspect question — aspect word AND question shape.
+  if (FACTUAL_ASPECT_PATTERN.test(value) && QUESTION_SHAPE_PATTERN.test(value)) return true;
   return false;
 }
 

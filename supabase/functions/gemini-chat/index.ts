@@ -48,7 +48,7 @@
 
 import { createClient, type SupabaseClient } from "npm:@supabase/supabase-js@2.57.4";
 import { assessResearchSources, fallbackOutputTokens, isBlockedAdultHost, parseRateLimitRetrySeconds, researchTrustTier, shouldSearchWeb, sourceKind } from "./chat-policy.ts";
-import { buildFallbackQueries, buildInsufficientWarning, checkPlainAnswerFactuality, checkRiverClaims, claimStatusForReply, countRejectionReasons, downgradeVerifiedText, findUnsupportedCitations, mapClaimEvidence, mergeSearchResults, MODEL_VISIBLE_SOURCES, modelVisibleSources, shouldRetrySearch, sourceDisplayLabel, truncateText, validateCitations } from "./research-evidence.ts";
+import { buildInsufficientWarning, buildSearchQueries, checkPlainAnswerFactuality, checkRiverClaims, claimStatusForReply, countRejectionReasons, downgradeVerifiedText, findUnsupportedCitations, mapClaimEvidence, mergeSearchResults, MODEL_VISIBLE_SOURCES, modelVisibleSources, shouldRetrySearch, sourceDisplayLabel, truncateText, validateCitations } from "./research-evidence.ts";
 // Direct outbound page fetching is intentionally disabled until DNS pinning or a
 // trusted outbound proxy is implemented. Tavily search-result snippets remain enabled.
 
@@ -3411,7 +3411,13 @@ Deno.serve(async (req: Request) => {
             let searchAttempts = 1;
             let allSearchResults = filterTavilyResults(tav.results);
             let sourceAssessment = assessResearchSources(allSearchResults, message);
-            for (const fallbackQuery of buildFallbackQueries(message)) {
+            // Phase 3B (F2): bilingual fallback queries — for a Bangla
+            // question the English translation (and a source-hinted English
+            // variant) rank institutional sources better than Bangla
+            // keywords alone (live L1/L2 returned no qualifiable source
+            // from Bangla queries). buildSearchQueries falls back to the
+            // keyword variants for non-Bangla messages.
+            for (const fallbackQuery of buildSearchQueries(message)) {
               if (!shouldRetrySearch(sourceAssessment.sufficient, searchAttempts)) break;
               searchAttempts += 1;
               const depth = searchAttempts >= 3 ? "advanced" : "basic";
