@@ -48,7 +48,7 @@
 
 import { createClient, type SupabaseClient } from "npm:@supabase/supabase-js@2.57.4";
 import { assessResearchSources, fallbackOutputTokens, isBlockedAdultHost, parseRateLimitRetrySeconds, researchTrustTier, shouldSearchWeb, sourceKind } from "./chat-policy.ts";
-import { buildFallbackQueries, buildInsufficientWarning, claimStatusForReply, countRejectionReasons, downgradeVerifiedText, findUnsupportedCitations, mergeSearchResults, MODEL_VISIBLE_SOURCES, modelVisibleSources, shouldRetrySearch, sourceDisplayLabel, truncateText, validateCitations } from "./research-evidence.ts";
+import { buildFallbackQueries, buildInsufficientWarning, checkPlainAnswerFactuality, claimStatusForReply, countRejectionReasons, downgradeVerifiedText, findUnsupportedCitations, mergeSearchResults, MODEL_VISIBLE_SOURCES, modelVisibleSources, shouldRetrySearch, sourceDisplayLabel, truncateText, validateCitations } from "./research-evidence.ts";
 // Direct outbound page fetching is intentionally disabled until DNS pinning or a
 // trusted outbound proxy is implemented. Tavily search-result snippets remain enabled.
 
@@ -1323,10 +1323,20 @@ async function handleChatStream(ctx: ChatStreamContext): Promise<Response> {
           }
         }
         const isMaxFinal = finishReason === "MAX_TOKENS" || finishReason === "length";
+        // Phase 2 factuality guard (streaming plain path): the full reply is
+        // accumulated in fullText. Flag unsupported institution/scientific-name
+        // claims and append the warning as a final text chunk so the client
+        // sees it as part of the reply (never blocks the stream).
+        const factualityGuard = checkPlainAnswerFactuality(fullText, []);
+        if (factualityGuard.warning) {
+          fullText += factualityGuard.warning;
+          send({ delta: factualityGuard.warning });
+        }
         send({
           done: true,
           provider,
           model,
+          factuality_flags: factualityGuard.flags,
           usage: { pt, ct, total, cost: estimateCost(model, pt, ct) },
           truncated: isMaxFinal && !looksComplete(fullText),
           // Fast Response System (v22): per-request performance measurement.
@@ -3359,10 +3369,15 @@ Deno.serve(async (req: Request) => {
                 if (isGarbageResponse(plain)) throw new Error("Provider returned no usable plain answer.");
                 const reply = stripToolBlock(plain.text);
                 const factualCheck = scanScientificClaims(reply);
+                // Phase 2 factuality guard (same as the normal plain path):
+                // this retry answer also has no search results behind it.
+                const factualityGuard = checkPlainAnswerFactuality(factualCheck.text, []);
+                const guardedReply = factualCheck.text + (factualityGuard.warning ?? "");
                 void logUsage(supabase, plain.provider, plain.model, "chat", result.pt + plain.pt, result.ct + plain.ct, result.total + plain.total, "success", null, userId, ownerLabel);
                 return json({
-                  reply: factualCheck.text, provider: plain.provider, model: plain.model, web_search_performed: false,
+                  reply: guardedReply, provider: plain.provider, model: plain.model, web_search_performed: false,
                   factuality_corrected: factualCheck.corrected,
+                  factuality_flags: factualityGuard.flags,
                   usage: { pt: plain.pt, ct: plain.ct, total: plain.total, cost: estimateCost(plain.model, plain.pt, plain.ct) },
                   timing: { ttft_ms: Date.now() - reqStart, total_ms: Date.now() - reqStart, fallback: fallbackAttempted },
                 });
@@ -3876,6 +3891,13 @@ Deno.serve(async (req: Request) => {
       if (scanResult.corrected) {
         replyText = scanResult.text;
       }
+      // Phase 2 factuality guard: the plain path has no search results, so
+      // any institution cited as a source or any scientific name stated is
+      // unverified. Flag it with a disclosure warning (never blocks).
+      const factualityGuard = checkPlainAnswerFactuality(replyText, []);
+      if (factualityGuard.warning) {
+        replyText += factualityGuard.warning;
+      }
       // Images are now routed to a vision-capable model (Gemini Vision, then
       // Groq Vision) before the normal dispatch — see the VISION block above.
       // The image is only "dropped" if the reply came from a provider that
@@ -3888,6 +3910,7 @@ Deno.serve(async (req: Request) => {
         model: result.model,
         truncated: stillTruncated,
         scientific_claim_corrected: scanResult.corrected,
+        factuality_flags: factualityGuard.flags,
         image_dropped: imageDropped,
         usage: { pt: result.pt, ct: result.ct, total: result.total, cost: estimateCost(result.model, result.pt, result.ct) },
         // Fast Response System (v22): per-request performance measurement.

@@ -359,3 +359,379 @@ export function countRejectionReasons(
   }
   return counts;
 }
+
+// ---------- Phase 2 factuality guard (plain-answer paths, 2026-12-11) ----------
+// The plain-answer paths (streaming + non-streaming) have NO search results,
+// so an institution cited as a source or a scientific name stated has no
+// verification behind it. These helpers detect exactly those two claim types
+// and flag them as UNVERIFIED. They never block an answer and never declare
+// anything verified — the caller appends a disclosure warning.
+//
+// Target incident: "বাংলাদেশের জাতীয় মাছ কী?" → মাহি + fabricated
+// "Bangladesh Fish and Deer Research Institute (BDMA)", "কৃষি মন্ত্রণালয়",
+// "কালের কণ্ঠ"/"দৈনিক আজ" as sources, with no URL or proof.
+//
+// Design notes (fail-closed, like the rest of this module):
+// - A claim is SUPPORTED only when every token of the cited name appears
+//   (whole-token, case-insensitive, Bangla trailing-ও clitic normalised)
+//   in ONE provided source's url/title/content, AND the name has at least
+//   one distinctive token. No sources (plain path) => every claim flagged.
+// - Acronyms must match literally: "BDMA" is NOT supported by a source
+//   that only mentions "BFRI". A shared generic word ("মন্ত্রণালয়",
+//   "ministry") never supports a claim on its own.
+
+export interface InstitutionClaim {
+  /** The cited institution name as written in the reply. */
+  institution: string;
+  /** The sourcing verb/phrase that was matched (e.g. "বলেছে"). */
+  verb: string;
+  /** The sentence fragment containing the claim. */
+  snippet: string;
+}
+
+export interface FactualityFlag {
+  type: "institution" | "scientific-name";
+  /** The claimed institution or scientific name. */
+  text: string;
+  /** Bangla explanation, used as one bullet of the warning. */
+  detail: string;
+}
+
+export interface FactualityGuardResult {
+  flags: FactualityFlag[];
+  /** Bangla disclosure to append to the reply, or null when nothing flagged. */
+  warning: string | null;
+}
+
+/** Bangla sourcing verbs (past tense; bare "বলে"/"জানায়" excluded — they
+ *  also mean "called"/"says" in non-sourcing constructions like "একে X বলে"). */
+const BN_SOURCE_VERBS = [
+  "একই তথ্য দিয়েছেন",
+  "একই তথ্য দিয়েছে",
+  "তথ্য দিয়েছেন",
+  "তথ্য দিয়েছে",
+  "নিশ্চিত করেছেন",
+  "নিশ্চিত করেছে",
+  "প্রকাশ করেছেন",
+  "প্রকাশ করেছে",
+  "ঘোষণা করেছেন",
+  "ঘোষণা করেছে",
+  "দাবি করেছেন",
+  "দাবি করেছে",
+  "জানিয়েছেন",
+  "জানিয়েছে",
+  "বলেছেন",
+  "বলেছে",
+];
+
+/** English sourcing verbs. */
+const EN_SOURCE_VERBS = [
+  "announced",
+  "confirmed",
+  "reported",
+  "claimed",
+  "stated",
+  "noted",
+  "said",
+];
+
+/** Words that are too generic to identify an institution on their own.
+ *  A claim whose name has no token outside this set cannot be verified. */
+const GENERIC_INSTITUTION_TOKENS = new Set([
+  "বাংলাদেশ", "bangladesh", "জাতীয়", "national",
+  "মন্ত্রণালয়", "ministry", "ইনস্টিটিউট", "institute",
+  "অধিদপ্তর", "department", "দপ্তর", "office",
+  "গবেষণা", "research", "বিভাগ", "division",
+  "কমিশন", "commission", "বোর্ড", "board",
+  "সংস্থা", "agency", "কেন্দ্র", "centre", "center",
+  "বিশ্ববিদ্যালয়", "university", "কলেজ", "college",
+  "দৈনিক", "daily", "পত্রিকা", "newspaper",
+  "the", "of", "and", "ও", "এর", "এবং", "a", "an",
+  "for", "in", "on", "to", "by", "with", "from", "at", "as", "per",
+]);
+
+/** Lowercase Latin words that are NOT a species epithet: prepositions,
+ *  articles and common verbs, so "Department of", "Kantho reported" and
+ *  "Agriculture announced" are never mistaken for a Latin binomial. */
+const NON_EPITHET_WORDS = new Set([
+  "of", "the", "and", "for", "in", "on", "to", "with", "from", "by", "at",
+  "as", "is", "are", "was", "were", "be", "been", "being", "has", "have", "had",
+  "it", "its", "this", "that", "these", "those", "an", "a", "or", "but",
+  "not", "no", "per", "via", "under", "over", "between", "among",
+  "said", "stated", "confirmed", "reported", "announced", "claimed", "noted",
+  "told", "asked", "added", "wrote", "published", "found", "showed", "says",
+  "say", "tells", "tell", "gives", "gave", "makes", "made", "takes", "took",
+  "comes", "came", "goes", "went", "means", "meant", "includes", "included",
+  "contains", "contained", "uses", "used", "shows", "provides", "provided",
+  "offers", "offered", "began", "begins", "ended", "ends", "became", "becomes",
+  "remains", "remained", "seems", "seemed", "appears", "appeared",
+  "will", "would", "can", "could", "should", "may", "might", "must",
+  "do", "does", "did", "done", "having",
+  // Common English verbs (past/present) — "John discovered" and
+  // "Smith invented" are people doing things, not Latin binomials.
+  "discovered", "invented", "created", "founded", "established", "built",
+  "designed", "developed", "introduced", "proposed", "suggested", "believed",
+  "thought", "knew", "knows", "wanted", "needed", "worked", "lived", "died",
+  "born", "grew", "studied", "taught", "wrote", "read", "spoke", "travelled",
+  "traveled", "visited", "met", "saw", "heard", "watched", "played",
+  "started", "finished", "continued", "stopped", "tried", "helped", "allowed",
+  "called", "named", "titled", "known", "became", "become", "remained",
+  "seemed", "appeared", "looked", "felt", "turned", "changed", "moved",
+  "walked", "ran", "sat", "stood", "slept", "ate", "drank", "bought", "sold",
+  "paid", "sent", "received", "gave", "took", "brought", "carried", "held",
+  "kept", "left", "put", "set", "got", "gets", "getting", "makes", "making",
+  "takes", "taking", "comes", "coming", "goes", "going",
+]);
+
+/** Words that cannot be a genus (sentence-start articles, pronouns and
+ *  prepositions): "The scientific" is not a binomial. */
+const GENUS_EXCLUSIONS = new Set([
+  "the", "a", "an", "this", "that", "it", "he", "she", "they", "we", "you",
+  "i", "in", "on", "at", "for", "from", "with", "by", "as", "and", "but",
+  "or", "if", "when", "while", "of", "to",
+]);
+
+/** Strip a Bangla genitive suffix to recover the institution name.
+ *  The suffix is written "ের" (vowel sign + র) after a consonant-final stem
+ *  ("অধিদপ্তরের" -> "অধিদপ্তর"), "-এর" after a hyphenated Latin name
+ *  ("BFRI-এর" -> "BFRI"), and "র" after a vowel-final stem ("ঢাকার" ->
+ *  "ঢাকা"). A bare stem ending in "র" ("অধিদপ্তর") is left untouched. */
+function stripGenitive(name: string): string {
+  const n = (name ?? "").trim();
+  if (n.endsWith("-এর")) return n.slice(0, -3);
+  if (n.endsWith("এর")) return n.slice(0, -2);
+  if (n.endsWith("ের")) return n.slice(0, -2);
+  if (n.endsWith("র") && /[া ি ী ু ূ ো ৌ ে ৈ]/.test(n[n.length - 2] ?? "")) {
+    return n.slice(0, -1);
+  }
+  return n;
+}
+
+function splitSentences(text: string): string[] {
+  return (text ?? "")
+    .split(/[।!?…\n]+|\.\s+(?=[A-Z\u0980-\u09FF"'(])/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+/** Normalise one token for matching: lowercase, strip punctuation, strip a
+ *  trailing Bangla "ও" clitic ("আজও" -> "আজ"; "আলো" -> "আল" is harmless
+ *  because matching is whole-token, so "আল" never equals "আলোচনা").
+ *  The strip keeps combining marks (\p{M}): Bangla vowel signs (া, ো) and
+ *  the nukta (য় = য + ়) are marks, and stripping them would mangle words
+ *  ("মন্ত্রণালয়" -> "মন্ত্রণালয", "আলো" -> "আল"). */
+function normaliseToken(token: string): string {
+  let t = (token ?? "").toLowerCase().replace(/^[^\p{L}\p{M}\p{N}]+|[^\p{L}\p{M}\p{N}]+$/gu, "");
+  if (/[\u0980-\u09FF]/.test(t) && t.length > 2 && t.endsWith("ও")) t = t.slice(0, -1);
+  return t;
+}
+
+function tokensOf(text: string): string[] {
+  return (text ?? "").split(/[\s,;:"'()[\]{}<>]+/).map(normaliseToken).filter(Boolean);
+}
+
+/** Clean a raw institution-name candidate taken from before a sourcing verb:
+ *  take the last comma segment (the subject sits closest to the verb), stop
+ *  at the first object marker (accusative "-কে" words, demonstratives), and
+ *  cap at 8 words. Returns "" when nothing usable remains. */
+function cleanInstitutionName(raw: string): string {
+  const segments = (raw ?? "").split(/[,;]/);
+  let name = segments[segments.length - 1].trim();
+  name = name.replace(/^(আর|এবং|তবে|কিন্তু|যেমন|এছাড়া|এছাড়াও|আবার|তাই|so|and|but|however|also|moreover)\s+/i, "");
+  const words = name.split(/\s+/).filter(Boolean);
+  const cut: string[] = [];
+  for (const w of words) {
+    // Object markers and sentence adverbs end the subject; the institution
+    // name sits before them. ("আজ" is deliberately NOT a stop word: it is
+    // part of names like "দৈনিক আজ".)
+    if (/কে$/.test(w) || ["এ", "এই", "সেই", "ওই", "একই", "টি", "টা", "আবার", "এখন", "তখন", "তবে", "কিন্তু"].includes(w)) break;
+    cut.push(w);
+    if (cut.length >= 8) break;
+  }
+  return cut.join(" ").replace(/[.,;:'"]+$/g, "").trim();
+}
+
+/** Add one claim. The name is kept whole on purpose: splitting on " ও " /
+ *  " and " would also split real names that contain those words
+ *  ("Bangladesh Fish and Deer Research Institute", "মৎস্য ও প্রাণিসম্পদ
+ *  মন্ত্রণালয়"), producing wrong fragments. A joined name is flagged as
+ *  one claim; the warning still names every institution in it. */
+function pushClaim(
+  claims: InstitutionClaim[],
+  institution: string,
+  verb: string,
+  snippet: string,
+): void {
+  const cleaned = cleanInstitutionName(institution);
+  if (cleaned.length >= 2) claims.push({ institution: cleaned, verb, snippet });
+}
+
+/**
+ * Find institution-as-source claims in a reply:
+ *  - "X বলেছে / নিশ্চিত করেছে / জানিয়েছে / প্রকাশ করেছে / ঘোষণা করেছে /
+ *     দাবি করেছে / তথ্য দিয়েছে" (Bangla)
+ *  - "X-এর তথ্য অনুযায়ী / অনুসারে", "X অনুযায়ী / অনুসারে"
+ *  - "X said / stated / confirmed / reported / announced / claimed / noted"
+ *  - "according to X", "as per X"
+ * Name extraction is heuristic (subject position); the guard is fail-closed,
+ * so an imprecise name is still flagged rather than trusted.
+ */
+export function extractInstitutionClaims(reply: string): InstitutionClaim[] {
+  const claims: InstitutionClaim[] = [];
+  for (const sentence of splitSentences(reply)) {
+    // Bangla: "X-এর/র তথ্য অনুযায়ী / অনুসারে" — the genitive suffix is
+    // written "ের" after a consonant stem, "-এর" after a Latin name, and
+    // "র" after a vowel stem; strip it to recover the institution name.
+    const accordingMatch = sentence.match(
+      /(.+?)\s+তথ্য\s+অনু(?:যায়ী|সারে)/,
+    );
+    if (accordingMatch) {
+      pushClaim(claims, stripGenitive(accordingMatch[1]), "তথ্য অনুযায়ী", sentence);
+    }
+    // Bangla: "X অনুযায়ী / অনুসারে" (excluding the "তথ্য অনুযায়ী" case above,
+    // which is deduped by institution name below).
+    const plainAccording = sentence.match(/(.+?)\s+অনু(?:যায়ী|সারে)/);
+    if (plainAccording && !/তথ্য\s*$/.test(plainAccording[1])) {
+      pushClaim(claims, plainAccording[1], "অনুযায়ী", sentence);
+    }
+    // Bangla sourcing verbs: name is the subject before the verb.
+    for (const verb of BN_SOURCE_VERBS) {
+      const idx = sentence.indexOf(verb);
+      if (idx <= 0) continue;
+      pushClaim(claims, sentence.slice(0, idx), verb, sentence);
+      break;
+    }
+    // English: "according to X" / "as per X".
+    const enAccording = sentence.match(
+      /(?:according to|as per)\s+([A-Z][A-Za-z .&'()-]{1,60}?)(?:,|\s+(?:said|stated|confirmed|reported|announced|claimed|noted|that|is|are|was|were)|\s*$|\.)/i,
+    );
+    if (enAccording) {
+      pushClaim(claims, enAccording[1], "according to", sentence);
+    }
+    // English: "X <verb>" — name is the leading capitalised phrase.
+    for (const verb of EN_SOURCE_VERBS) {
+      const re = new RegExp(`^(.+?)\\b${verb}\\b`, "i");
+      const m = sentence.match(re);
+      if (!m) continue;
+      const leading = m[1].trim();
+      const words = leading.split(/\s+/).filter(Boolean);
+      const kept: string[] = [];
+      for (const w of words) {
+        const isCapitalised = /^[A-Z\u0980-\u09FF]/.test(w);
+        const isConnector = /^(of|the|and|for|&)$/i.test(w);
+        if (isCapitalised || (kept.length > 0 && isConnector)) kept.push(w);
+        else break;
+      }
+      // A lone "The"/"This"/"It" is not an institution.
+      const name = kept.join(" ");
+      if (/^(the|a|an|this|that|it|he|she|they|we|you|i)$/i.test(name)) continue;
+      if (kept.length >= 1 && name.length >= 2) {
+        pushClaim(claims, name, verb, sentence);
+      }
+      break;
+    }
+  }
+  // Dedupe by normalised institution name (keep first occurrence).
+  const seen = new Set<string>();
+  return claims.filter((c) => {
+    const key = tokensOf(c.institution).join(" ");
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+/**
+ * Find scientific names in a reply:
+ *  (a) after an explicit label — "বৈজ্ঞানিক নাম X" / "scientific name is X";
+ *  (b) a bare Latin binomial (Capitalised genus + lowercase species), with
+ *      common English words excluded as the second word so "Department of"
+ *      or "Ministry of Agriculture" is never mistaken for a binomial.
+ * Single words ("Hilsa", "Mahseer", "Bangladesh") are common names, not
+ * scientific names, and are not flagged by this helper.
+ */
+export function extractScientificNames(reply: string): string[] {
+  const found: string[] = [];
+  const text = reply ?? "";
+  // (a) Explicit label.
+  const labelRe =
+    /(?:বৈজ্ঞানিক\s+নাম|scientific\s+name)\s*(?:is|হলো|হচ্ছে|:)?\s*([A-Z][a-z]+(?:\s+[a-z]+)?)/g;
+  for (const m of text.matchAll(labelRe)) found.push(m[1].trim());
+  // (b) Bare Latin binomial.
+  const binomialRe = /\b([A-Z][a-z]{2,})\s+([a-z]{3,})\b/g;
+  for (const m of text.matchAll(binomialRe)) {
+    if (GENUS_EXCLUSIONS.has(m[1].toLowerCase())) continue;
+    if (NON_EPITHET_WORDS.has(m[2].toLowerCase())) continue;
+    found.push(`${m[1]} ${m[2]}`);
+  }
+  return [...new Set(found)];
+}
+
+/** Whole-token set of one source (url + title + content, normalised). */
+function sourceTokenSet(source: EvidenceSource): Set<string> {
+  const parts = [source.url ?? "", source.title ?? "", source.content ?? ""].join(" ");
+  return new Set(tokensOf(parts));
+}
+
+/**
+ * Is a cited name supported by the provided sources? Supported only when
+ * the name has at least one distinctive token AND every token of the name
+ * appears (whole-token, normalised) in ONE source. Empty sources => false.
+ * This is a negative control: it can only fail to confirm, never verify.
+ */
+export function sourceSupportsName(name: string, sources: EvidenceSource[]): boolean {
+  const nameTokens = tokensOf(name);
+  if (nameTokens.length === 0) return false;
+  if (!nameTokens.some((t) => !GENERIC_INSTITUTION_TOKENS.has(t))) return false;
+  for (const source of sources ?? []) {
+    const set = sourceTokenSet(source);
+    if (nameTokens.every((t) => set.has(t))) return true;
+  }
+  return false;
+}
+
+/** One bullet of the warning, per flag. */
+function flagDetail(flag: FactualityFlag): string {
+  if (flag.type === "institution") {
+    return `‘${flag.text}’-কে সূত্র হিসেবে উল্লেখ করা হয়েছে, কিন্তু এর পক্ষে কোনো URL বা নির্দিষ্ট প্রমাণ দেওয়া হয়নি।`;
+  }
+  return `‘${flag.text}’ বৈজ্ঞানিক নামটি কোনো যাচাইকৃত সূত্র ছাড়া দেওয়া হয়েছে।`;
+}
+
+/**
+ * The Phase 2 factuality guard. Takes a plain-answer reply and the sources
+ * the model was shown (empty in the plain paths) and flags every
+ * institution-as-source claim and every scientific name that no provided
+ * source supports. A claim accompanied by a URL is still flagged when the
+ * URL itself is not among the provided sources — the URL is unverified.
+ */
+export function checkPlainAnswerFactuality(
+  reply: string,
+  sources: EvidenceSource[],
+): FactualityGuardResult {
+  const flags: FactualityFlag[] = [];
+  for (const claim of extractInstitutionClaims(reply ?? "")) {
+    if (!sourceSupportsName(claim.institution, sources ?? [])) {
+      flags.push({ type: "institution", text: claim.institution, detail: "" });
+    }
+  }
+  for (const name of extractScientificNames(reply ?? "")) {
+    if (!sourceSupportsName(name, sources ?? [])) {
+      flags.push({ type: "scientific-name", text: name, detail: "" });
+    }
+  }
+  // Dedupe by (type, text); attach the detail text.
+  const seen = new Set<string>();
+  const unique = flags.filter((f) => {
+    const key = `${f.type}|${f.text}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  }).map((f) => ({ ...f, detail: flagDetail(f) }));
+  if (unique.length === 0) return { flags: [], warning: null };
+  const warning =
+    "\n\nসতর্কতা: এই উত্তরের নিচের দাবিগুলো যাচাই করা হয়নি:\n" +
+    unique.map((f) => `- ${f.detail}`).join("\n") +
+    "\nযাচাই না করে এগুলো সত্য হিসেবে গ্রহণ করবেন না।";
+  return { flags: unique, warning };
+}
