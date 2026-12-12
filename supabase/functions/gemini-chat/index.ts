@@ -3925,7 +3925,13 @@ Deno.serve(async (req: Request) => {
                   judgeUsage = { pt: jr.pt, ct: jr.ct, total: jr.total };
                   return jr.text;
                 };
-                const verification = await verifyClaims(citedText, modelVisible, judge, { timeoutMs: 20000 });
+                const verification = await verifyClaims(citedText, modelVisible, judge, {
+                  timeoutMs: 20000,
+                  // Phase 4E TPM-aware: initial+follow-up already spent
+                  // this minute; bounded wait for the free-tier window.
+                  recentTokens: result.total + followUp.total,
+                  maxWaitMs: 20000,
+                });
                 const flaggedClaims = verification.claims.filter(
                   (c) => c.status === "CONTRADICTED" || c.status === "UNSUPPORTED",
                 );
@@ -3943,6 +3949,8 @@ Deno.serve(async (req: Request) => {
                   judge_failure_reason: verification.judgeFailureReason,
                   judge_latency_ms: Date.now() - judgeStart,
                   judge_usage: judgeUsage,
+                  budget_plan: verification.budgetPlan ?? null,
+                  disclosure: verification.disclosure ?? null,
                   claims: verification.claims.map((c) => ({
                     claim: c.claim.slice(0, 200),
                     status: c.status,
