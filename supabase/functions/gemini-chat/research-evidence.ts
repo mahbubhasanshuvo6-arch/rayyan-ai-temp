@@ -1064,6 +1064,12 @@ const NON_RIVER_WORDS = new Set([
   "দিয়ে", "থেকে", "পর্যন্ত", "মধ্যে", "জন্য", "সাথে", "সঙ্গে",
   "এবং", "আর", "তবে", "কিন্তু", "যেমন", "না", "নয়",
   "তাদের", "আমাদের", "তোমাদের", "যাদের",
+  // Phase 4F (live v40 false positives): common words the list-walk and
+  // comma step-over extracted as river names ("পরিচিত নদীগুলোর",
+  // "সহ বহু নদীতে", "যদিও ... নদী", "পাওয়া যায়", "বৃহৎ নদী"), plus the
+  // ়-variant of বড় and region nouns (অঞ্চলের, v39).
+  "পরিচিত", "বহু", "যদিও", "যায়", "বৃহৎ", "বড়", "অঞ্চল", "অঞ্চলের",
+  "এলাকা", "এলাকার", "সহ", "মাধ্যমে", "হিসেবে", "অনুযায়ী",
   "the", "a", "an", "this", "that", "these", "those", "some", "every", "main",
 ]);
 
@@ -1259,6 +1265,8 @@ const RIVER_NAME_ALIASES: Record<string, string[]> = {
   // আয়েয়ারওয়াদি was flagged although the ScienceDirect source is about
   // the Ayeyarwady River).
   "আয়েয়ারওয়াদি": ["ayeyarwady", "irrawaddy"],
+  "আন্ধারমানিক": ["andharmanik", "andhar manik"],
+  "andharmanik": ["আন্ধারমানিক"],
   "ayeyarwady": ["আয়েয়ারওয়াদি"],
   "irrawaddy": ["আয়েয়ারওয়াদি"],
   "ফেনী": ["feni"],

@@ -89,6 +89,8 @@ test("Phase4E river FP examination: বড়/অঞ্চলের root cause (no 
     [{ url: "https://example.org", title: "hilsa", content: "hilsa found in Meghna river" }],
   );
   const names = result.flags.map((f) => f.river);
-  assert.ok(names.includes("বড়") || names.includes("অঞ্চলের"),
-    "documented FP reproduced: " + names.join(","));
+  // Phase 4F fixed this FP (MD-authorized guard change); examination
+  // test now asserts the corrected behaviour.
+  assert.ok(!names.includes("বড়") && !names.includes("অঞ্চলের"),
+    "FP fixed in Phase 4F: " + names.join(","));
 });

@@ -3955,6 +3955,7 @@ Deno.serve(async (req: Request) => {
                     claim: c.claim.slice(0, 200),
                     status: c.status,
                     evidence_sources: c.evidenceSources,
+                    evidence_sources_pre_shrink: c.evidenceSourcesPreShrink ?? c.evidenceSources.length,
                   })),
                 };
                 void logUsage(supabase, "groq", "openai/gpt-oss-120b", "semantic_verify", judgeUsage.pt, judgeUsage.ct, judgeUsage.total, verification.verificationStatus === "unavailable" ? "error" : "success", verification.judgeFailureReason, userId, ownerLabel);

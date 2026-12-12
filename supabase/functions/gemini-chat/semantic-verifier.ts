@@ -47,6 +47,8 @@ status: SemanticClaimStatus;
 evidenceSources: number[];
 /** Judge's evidence quote, present only when it passed substring check. */
 evidenceQuote: string | null;
+/** Phase 4F: evidence count before TPM shrink (observability). */
+evidenceSourcesPreShrink?: number;
 }
 
 export interface VerificationResult {
@@ -297,11 +299,13 @@ excerpt: truncateExcerpt(e.excerpt, claim, excerptChars),
 })),
 }));
 let items = buildItems(claimTexts.length, MAX_EXCERPTS_PER_CLAIM, DEFAULT_EXCERPT_MAX_CHARS);
-const results: ClaimVerification[] = items.map((item) => ({
+const preShrinkEvidenceCounts = items.map((item) => item.evidence.length);
+const results: ClaimVerification[] = items.map((item, i) => ({
 claim: item.claim,
 status: "UNVERIFIED",
 evidenceSources: item.evidence.map((e) => e.sourceIndex),
 evidenceQuote: null,
+evidenceSourcesPreShrink: preShrinkEvidenceCounts[i],
 }));
 let budgetPlan: JudgeBudgetPlan | null = null;
 const finish = (
@@ -382,6 +386,11 @@ claimCap,
 excerptsPerClaim: perClaim,
 excerptMaxChars: excerptChars,
 };
+// Phase 4F observability: evidenceSources reflects what the judge
+// actually saw (post-shrink); pre-shrink count stays separate.
+results.forEach((r, i) => {
+if (items[i]) r.evidenceSources = items[i].evidence.map((e) => e.sourceIndex);
+});
 if (action === "skip") return finish("unavailable", "judge_skipped_tpm_budget");
 if (action === "wait_then_call") {
 const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
@@ -408,7 +417,12 @@ const verdicts = parseJudgeVerdicts(raw, judgeable.map(({ item }) => item));
 if (!verdicts) return finish("unavailable", "judge_invalid_json");
 verdicts.forEach((verdict, j) => {
 const target = results[judgeable[j].i];
-target.status = verdict.status;
+// Phase 4F (MD rule): when TPM shrink truncated the evidence, an
+// UNSUPPORTED verdict may only mean the support was cut away -
+// absence of evidence is UNVERIFIED, never UNSUPPORTED.
+target.status = verdict.status === "UNSUPPORTED" && shrinkSteps.length > 0
+? "UNVERIFIED"
+: verdict.status;
 target.evidenceQuote = verdict.evidenceQuote;
 });
 return finish("completed", null);
@@ -472,6 +486,33 @@ export function truncateExcerpt(
     if (idx >= 0 && (hit < 0 || idx < hit)) hit = idx;
   }
   if (hit < 0) return text.slice(0, maxChars);
+  // Phase 4F: prefer whole sentences containing claim tokens (evidence
+  // quality under shrink) over a blind character window.
+  const sentences = text.split(/(?<=[.!?।])\s+/);
+  const claimTokens = extractContentTokens(claim).map((t) => t.toLowerCase());
+  const picked: string[] = [];
+  let used = 0;
+  for (const s of sentences) {
+    const ls = s.toLowerCase();
+    if (!claimTokens.some((t) => ls.includes(t))) continue;
+    if (used + s.length > maxChars && picked.length > 0) continue;
+    picked.push(s);
+    used += s.length + 1;
+    if (used >= maxChars) break;
+  }
+  if (picked.length > 0) {
+    const joined = picked.join(" ");
+    if (joined.length <= maxChars) return joined;
+    // Single over-long sentence: window around the claim-token hit.
+    const lowerJoined = joined.toLowerCase();
+    let hitAt = -1;
+    for (const t of claimTokens) {
+      const idx = lowerJoined.indexOf(t);
+      if (idx >= 0 && (hitAt < 0 || idx < hitAt)) hitAt = idx;
+    }
+    const start = Math.max(0, Math.min((hitAt < 0 ? 0 : hitAt) - Math.floor(maxChars / 3), joined.length - maxChars));
+    return joined.slice(start, start + maxChars);
+  }
   const start = Math.max(0, Math.min(hit - Math.floor(maxChars / 3), text.length - maxChars));
   return text.slice(start, start + maxChars);
 }
