@@ -48,7 +48,7 @@
 
 import { createClient, type SupabaseClient } from "npm:@supabase/supabase-js@2.57.4";
 import { assessResearchSources, fallbackOutputTokens, isBlockedAdultHost, parseRateLimitRetrySeconds, researchTrustTier, shouldSearchWeb, sourceKind } from "./chat-policy.ts";
-import { buildInsufficientWarning, buildResearchObservability, buildSearchQueries, checkPlainAnswerFactuality, checkRiverClaims, claimStatusForReply, countRejectionReasons, downgradeVerifiedText, findUnsupportedCitations, mapClaimEvidence, mergeSearchResults, MODEL_VISIBLE_SOURCES, modelVisibleSources, shouldRetrySearch, sourceDisplayLabel, translateSearchTerms, truncateText, validateCitations } from "./research-evidence.ts";
+import { buildInsufficientWarning, buildModelObservability, buildResearchObservability, buildSearchQueries, checkMonthClaims, checkPlainAnswerFactuality, checkRiverClaims, decideHardModelRetry, claimStatusForReply, countRejectionReasons, downgradeVerifiedText, findUnsupportedCitations, mapClaimEvidence, mergeSearchResults, planFollowupGroqModels, planInitialModels, MODEL_VISIBLE_SOURCES, modelVisibleSources, shouldRetrySearch, sourceDisplayLabel, translateSearchTerms, truncateText, validateCitations, type ModelFailure } from "./research-evidence.ts";
 // Direct outbound page fetching is intentionally disabled until DNS pinning or a
 // trusted outbound proxy is implemented. Tavily search-result snippets remain enabled.
 
@@ -1162,6 +1162,7 @@ async function handleChatStream(ctx: ChatStreamContext): Promise<Response> {
   // (never "*"). Shadows the module-level jsonResponse() inside this function.
   const json = (obj: unknown, status = 200) => jsonResponse(obj, status, origin);
   const streamSystem = stripToolInstructions(effectiveSystem);
+  const streamRoute = classifyComplexity(enrichedMessage);
   const streamAbort = new AbortController();
   const groqHistory = [...history, { role: "user", content: enrichedMessage }];
 
@@ -1172,7 +1173,7 @@ async function handleChatStream(ctx: ChatStreamContext): Promise<Response> {
     // simple questions stream from the fast model (20B, 512 tokens), hard
     // ones from the big model. One fallback attempt to the other Groq
     // model. No Gemini streaming attempt (text never waits on Gemini).
-    const route = classifyComplexity(enrichedMessage);
+    const route = streamRoute;
     const fastFirst = route === "simple";
     const firstModel = fastFirst ? FAST_TEXT_MODEL : s.model;
     const firstMax = fastFirst ? FAST_MAX_TOKENS : s.max_tokens;
@@ -1184,7 +1185,9 @@ async function handleChatStream(ctx: ChatStreamContext): Promise<Response> {
         name: "groq",
         gen: () => streamGroq(firstModel, streamSystem, groqHistory, s.temperature, firstMax, streamAbort.signal, fastFirst),
       });
-      if (secondModel !== firstModel) {
+      // Phase 3D (B, fail-closed): a hard question never falls back to
+      // the small model, streaming included. Simple route unchanged.
+      if (secondModel !== firstModel && route !== "hard") {
         attempts.push({
           name: "groq",
           gen: () => streamGroq(secondModel, streamSystem, groqHistory, s.temperature, secondMax, streamAbort.signal, !fastFirst),
@@ -1336,6 +1339,17 @@ async function handleChatStream(ctx: ChatStreamContext): Promise<Response> {
           done: true,
           provider,
           model,
+          // Phase 3D (A): model downgrade observability.
+          ...buildModelObservability({
+            route: streamRoute,
+            initialModel: streamRoute === "hard" ? s.model : FAST_TEXT_MODEL,
+            followupModel: null,
+            initialFailure: fallbackAttempted && lastErr
+              ? { stage: "initial", status: lastErr.status, message: lastErr.message }
+              : null,
+            followupFailure: null,
+            downgraded: streamRoute === "hard" && model !== s.model,
+          }),
           factuality_flags: factualityGuard.flags,
           usage: { pt, ct, total, cost: estimateCost(model, pt, ct) },
           truncated: isMaxFinal && !looksComplete(fullText),
@@ -2725,8 +2739,29 @@ Deno.serve(async (req: Request) => {
       let result!: ProviderResult;
       let primaryErr: { status: number; message: string } | null = null;
       let fallbackAttempted = false;
+      // Phase 3D (A+B): hard/research answers are fail-closed — the big
+      // model or a sources-only UNVERIFIED answer, never a silent
+      // small-model downgrade (live L4, 2026-12-12). Track both stages
+      // separately for the response evidence.
+      const chatRoute = classifyComplexity(message);
+      const researchRequired = shouldSearchWeb(message);
+      const hardOrResearch = chatRoute === "hard" || researchRequired;
+      let initialModel: string | null = null;
+      let initialFailure: ModelFailure | null = null;
+      let followupModel: string | null = null;
+      let followupFailure: ModelFailure | null = null;
+      let modelDowngraded = false;
+      const modelObs = () => buildModelObservability({
+        route: chatRoute,
+        initialModel,
+        followupModel,
+        initialFailure,
+        followupFailure,
+        downgraded: modelDowngraded,
+      });
 
       const primaryProvider = s.provider ?? "gemini";
+      if (primaryProvider !== "groq") initialModel = s.model;
 
       // ---- STREAM MODE (opt-in via body.stream === true) ----
       // Returns an SSE stream instead of a single JSON reply. Only plain
@@ -2879,7 +2914,9 @@ Deno.serve(async (req: Request) => {
         primaryErr = { status: 0, message: "HF_TOKEN not configured" };
         result = null as unknown as ProviderResult;
       } else if (primaryProvider === "groq" && GROQ_KEY && Date.now() < groqCooldownUntil) {
+        initialModel = hardOrResearch ? s.model : FAST_TEXT_MODEL;
         primaryErr = { status: 429, message: "Groq rate-limit cooldown active; use configured fallback providers." };
+        initialFailure = { stage: "initial", status: 429, message: primaryErr.message };
         result = null as unknown as ProviderResult;
       } else if (primaryProvider === "groq" && GROQ_KEY) {
         // Fast Response System (v22): route simple questions to the small
@@ -2888,19 +2925,29 @@ Deno.serve(async (req: Request) => {
         // model on a retryable failure; the same request is never run more
         // than twice, and Gemini is never waited on for text (step 2a is
         // disabled — see TEXT_GEMINI_FALLBACK).
-        const route = classifyComplexity(message);
+        const route = chatRoute;
         const fastFirst = route === "simple";
         const firstModel = fastFirst ? FAST_TEXT_MODEL : s.model;
         const firstMax = fastFirst ? FAST_MAX_TOKENS : s.max_tokens;
         const secondModel = fastFirst ? s.model : FAST_TEXT_MODEL;
         // A hard question must retain its configured output budget on fallback.
         const secondMax = fallbackOutputTokens(route, s.max_tokens);
-        const textAttempts = firstModel === secondModel
-          ? [{ model: firstModel, maxTokens: firstMax, fast: fastFirst }]
-          : [
-              { model: firstModel, maxTokens: firstMax, fast: fastFirst },
-              { model: secondModel, maxTokens: secondMax, fast: !fastFirst },
-            ];
+        initialModel = firstModel;
+        // Phase 3D (B, fail-closed): a hard/research question gets ONLY
+        // the big model at this stage — no small-model second attempt.
+        // The simple route keeps the existing two-model fallback exactly.
+        const plannedModels = planInitialModels({
+          route,
+          hardOrResearch,
+          hardModel: s.model,
+          fastModel: FAST_TEXT_MODEL,
+        });
+        const textAttempts = plannedModels.map((model) => ({
+          model,
+          maxTokens: model === firstModel ? firstMax : secondMax,
+          fast: model === FAST_TEXT_MODEL,
+        }));
+        let hardRetried = false;
         for (let gi = 0; gi < textAttempts.length; gi++) {
           const att = textAttempts[gi];
           try {
@@ -2911,6 +2958,7 @@ Deno.serve(async (req: Request) => {
             );
             if (isGarbageResponse(r)) {
               primaryErr = { status: 502, message: `Groq model ${att.model} returned an empty or unusable response.` };
+              if (!initialFailure) initialFailure = { stage: "initial", status: 502, message: primaryErr.message };
               result = null as unknown as ProviderResult;
               if (gi > 0) fallbackAttempted = true;
               continue;
@@ -2921,8 +2969,40 @@ Deno.serve(async (req: Request) => {
           } catch (e) {
             const err = e as Error & { status?: number };
             primaryErr = { status: err.status ?? 0, message: err.message };
+            if (!initialFailure) initialFailure = { stage: "initial", status: primaryErr.status, message: primaryErr.message };
             result = null as unknown as ProviderResult;
             if (gi > 0) fallbackAttempted = true;
+            if (hardOrResearch) {
+              // One transient retry of the SAME big model, only with a
+              // valid short Retry-After inside the deadline budget
+              // (decideHardModelRetry). Otherwise fail closed below.
+              const decision = decideHardModelRetry({
+                status: primaryErr.status,
+                message: primaryErr.message,
+                elapsedMs: Date.now() - reqStart,
+                alreadyRetried: hardRetried,
+              });
+              if (decision.retry) {
+                hardRetried = true;
+                await sleep(decision.waitSeconds * 1000);
+                try {
+                  const retried = await callGroq(
+                    att.model, groqRequestSystem,
+                    [...history, { role: "user", content: enrichedMessage }],
+                    s.temperature, att.maxTokens, undefined, att.fast
+                  );
+                  if (!isGarbageResponse(retried)) {
+                    result = retried;
+                    break;
+                  }
+                  primaryErr = { status: 502, message: `Groq model ${att.model} returned empty after hard-model retry.` };
+                } catch (retryError) {
+                  const retryErr = retryError as Error & { status?: number };
+                  primaryErr = { status: retryErr.status ?? 0, message: retryErr.message };
+                }
+              }
+              break; // hard/research: never fall through to the small model
+            }
             // Retry a short Groq per-minute 429 once after its advertised delay.
             // Long daily/TPD waits are skipped; the next model/provider fallback
             // is safer than holding the request open for minutes.
@@ -3040,9 +3120,13 @@ Deno.serve(async (req: Request) => {
         // Try the configured fallback model first. If it returns empty content
         // (common with gpt-oss reasoning models on large prompts), retry with
         // qwen/qwen3.8-27b — a non-reasoning model that produces content reliably.
-        const groqModelsToTry = s.fallback_model === "qwen/qwen3.8-27b"
-          ? [s.fallback_model]
-          : [s.fallback_model, "qwen/qwen3.8-27b"];
+        // Phase 3D (B): hard/research fallback generation only on the
+        // hard model itself — never a smaller/other model.
+        const groqModelsToTry = hardOrResearch
+          ? [s.model]
+          : s.fallback_model === "qwen/qwen3.8-27b"
+            ? [s.fallback_model]
+            : [s.fallback_model, "qwen/qwen3.8-27b"];
         for (let gi = 0; gi < groqModelsToTry.length && !result; gi++) {
           const groqModel = groqModelsToTry[gi];
           try {
@@ -3155,6 +3239,7 @@ Deno.serve(async (req: Request) => {
       if (
         !result &&
         primaryErr &&
+        !hardOrResearch &&
         OPENROUTER_KEY &&
         (!groqErr || isRetryable(groqErr.status, groqErr.message)) &&
         (!geminiFallbackErr || isRetryable(geminiFallbackErr.status, geminiFallbackErr.message))
@@ -3189,7 +3274,25 @@ Deno.serve(async (req: Request) => {
         }
       }
 
-      if (!result) {
+      if (!result && hardOrResearch && researchRequired && primaryErr) {
+        // Phase 3D (B): the hard model failed at the initial stage, but
+        // research must not be replaced by a small-model answer. Continue
+        // to the server-enforced search with a placeholder result; the
+        // follow-up tries the hard model once (plus one transient retry)
+        // and otherwise returns sources-only UNVERIFIED.
+        result = {
+          text: "",
+          pt: 0,
+          ct: 0,
+          total: 0,
+          provider: primaryProvider,
+          model: s.model,
+          finishReason: "error",
+        };
+        if (!initialFailure) {
+          initialFailure = { stage: "initial", status: primaryErr.status, message: primaryErr.message };
+        }
+      } else if (!result) {
         // No fallback path taken.
         void logUsage(supabase, s.provider ?? "gemini", s.model, "chat", 0, 0, 0, "error", primaryErr?.message ?? "unknown", userId, ownerLabel);
         const status = primaryErr?.status || 503;
@@ -3233,7 +3336,10 @@ Deno.serve(async (req: Request) => {
             400
           );
         }
-        return json({ error: friendly }, status >= 400 && status < 600 ? status : 503);
+        return json(
+          { error: friendly, error_code: hardOrResearch ? "hard_model_unavailable" : undefined, ...modelObs() },
+          status >= 400 && status < 600 ? status : 503,
+        );
       }
 
       // 2.5) Auto-continue if the model was cut off by the output token limit.
@@ -3376,6 +3482,7 @@ Deno.serve(async (req: Request) => {
                 void logUsage(supabase, plain.provider, plain.model, "chat", result.pt + plain.pt, result.ct + plain.ct, result.total + plain.total, "success", null, userId, ownerLabel);
                 return json({
                   reply: guardedReply, provider: plain.provider, model: plain.model, web_search_performed: false,
+                  ...modelObs(),
                   factuality_corrected: factualCheck.corrected,
                   factuality_flags: factualityGuard.flags,
                   usage: { pt: plain.pt, ct: plain.ct, total: plain.total, cost: estimateCost(plain.model, plain.pt, plain.ct) },
@@ -3476,6 +3583,7 @@ Deno.serve(async (req: Request) => {
                 sources: leadSources,
                 search_queries: observability.search_queries,
                 rejected_sources: observability.rejected_sources,
+                ...modelObs(),
               });
             }
             // Distinct, institutionally accountable publisher domains are passed
@@ -3528,27 +3636,39 @@ Deno.serve(async (req: Request) => {
               // If Groq's follow-up fails, the caller returns the search
               // sources with a clear message instead of waiting on Gemini.
               // Groq follow-up (messages-based).
+              // Phase 3D (B, fail-closed): hard/research follow-up runs
+              // ONLY on the hard model — the groq-alt small model and
+              // other-provider fallbacks below are simple-route only.
               if (GROQ_KEY) {
-                const followModel = result.provider === "groq" ? result.model : groqFollowModel;
-                followProviders.push({
-                  name: "groq",
-                  model: followModel,
-                  call: async () =>
-                    callGroq(
-                      followModel,
-                      followSystem + researchContext + citationInstruction,
-                      [...history, { role: "user", content: enrichedMessage }],
-                      s.temperature,
-                      s.max_tokens,
-                    ),
-                });
+                const plannedFollowModels = hardOrResearch
+                  ? planFollowupGroqModels({
+                      hardOrResearch,
+                      hardModel: s.model,
+                      initialModel: result.model,
+                      fastModel: FAST_TEXT_MODEL,
+                    })
+                  : [result.provider === "groq" ? result.model : groqFollowModel];
+                for (const followModel of plannedFollowModels) {
+                  followProviders.push({
+                    name: "groq",
+                    model: followModel,
+                    call: async () =>
+                      callGroq(
+                        followModel,
+                        followSystem + researchContext + citationInstruction,
+                        [...history, { role: "user", content: enrichedMessage }],
+                        s.temperature,
+                        s.max_tokens,
+                      ),
+                  });
+                }
               }
               // Fast Response System (v22): second Groq follow-up with the
               // OTHER model. Each Groq model has its own TPM rate limit, so
               // when the first model is rate-limited (8000 TPM on the free
               // tier) the other usually still has budget. This keeps live-
               // info answers working instead of returning sources-only.
-              if (GROQ_KEY && result.provider === "groq") {
+              if (GROQ_KEY && result.provider === "groq" && !hardOrResearch) {
                 const otherModel = result.model === FAST_TEXT_MODEL ? s.model : FAST_TEXT_MODEL;
                 if (otherModel !== result.model) {
                   followProviders.push({
@@ -3565,8 +3685,8 @@ Deno.serve(async (req: Request) => {
                   });
                 }
               }
-              // OpenRouter as last resort.
-              if (OPENROUTER_KEY) {
+              // OpenRouter as last resort (never for hard/research).
+              if (OPENROUTER_KEY && !hardOrResearch) {
                 followProviders.push({
                   name: "openrouter",
                   model: "openrouter/free",
@@ -3580,8 +3700,8 @@ Deno.serve(async (req: Request) => {
                     ),
                 });
               }
-              // Ollama Cloud follow-up.
-              if (OLLAMA_KEY) {
+              // Ollama Cloud follow-up (never for hard/research).
+              if (OLLAMA_KEY && !hardOrResearch) {
                 const ollamaFollowModel = result.provider === "ollama" ? result.model : "deepseek-v4.1-flash";
                 followProviders.push({
                   name: "ollama",
@@ -3606,16 +3726,35 @@ Deno.serve(async (req: Request) => {
 
               let followUp: ProviderResult | null = null;
               const followErrors: string[] = [];
+              let hardFollowRetried = false;
               for (const fp of followProviders) {
+                followupModel = fp.model;
                 try {
                   let candidate: ProviderResult;
                   try {
                     candidate = await fp.call();
                   } catch (firstError) {
                     const first = firstError as Error & { status?: number };
-                    const retrySeconds = first.status === 429 && fp.name.startsWith("groq")
-                      ? parseRateLimitRetrySeconds(first.message)
-                      : 0;
+                    if (!followupFailure) {
+                      followupFailure = { stage: "followup", status: first.status ?? 0, message: first.message };
+                    }
+                    // Phase 3D (B): hard/research gets one transient
+                    // retry of the hard model under the same rule as the
+                    // initial stage; simple route keeps its 429 retry.
+                    const retrySeconds = hardOrResearch
+                      ? (() => {
+                          const d = decideHardModelRetry({
+                            status: first.status ?? 0,
+                            message: first.message,
+                            elapsedMs: Date.now() - reqStart,
+                            alreadyRetried: hardFollowRetried,
+                          });
+                          if (d.retry) hardFollowRetried = true;
+                          return d.retry ? d.waitSeconds : 0;
+                        })()
+                      : first.status === 429 && fp.name.startsWith("groq")
+                        ? parseRateLimitRetrySeconds(first.message)
+                        : 0;
                     if (retrySeconds > 0) {
                       console.warn("[gemini-chat] research_followup_retry", JSON.stringify({
                         provider: fp.name,
@@ -3637,6 +3776,9 @@ Deno.serve(async (req: Request) => {
                       break;
                     }
                   }
+                  if (!followupFailure) {
+                    followupFailure = { stage: "followup", status: 502, message: `${fp.name} (${fp.model}) returned garbage or empty response` };
+                  }
                   followErrors.push(`${fp.name}: garbage or empty response`);
                   console.warn("[gemini-chat] research_followup_provider_failure", JSON.stringify({
                     provider: fp.name,
@@ -3646,6 +3788,9 @@ Deno.serve(async (req: Request) => {
                   }));
                 } catch (fe) {
                   const ferr = fe as Error & { status?: number };
+                  if (!followupFailure) {
+                    followupFailure = { stage: "followup", status: ferr.status ?? 0, message: ferr.message };
+                  }
                   const safeMessage = (ferr.message || "unknown provider error")
                     .replace(/Bearer\s+\S+/gi, "Bearer [redacted]")
                     .replace(/(?:gsk_[A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9_-]{8,})/g, "[redacted]")
@@ -3666,6 +3811,8 @@ Deno.serve(async (req: Request) => {
                   `All follow-up providers failed: ${followErrors.join("; ")}`,
                 );
               }
+              followupModel = followUp.model;
+              modelDowngraded = hardOrResearch && followUp.model !== s.model;
 
               let citedText = followUp.text;
 
@@ -3748,6 +3895,11 @@ Deno.serve(async (req: Request) => {
               if (researchGuard.warning) citedText += researchGuard.warning;
               const riverCheck = checkRiverClaims(citedText, modelVisible);
               if (riverCheck.warning) citedText += riverCheck.warning;
+              // Phase 3D (C): month/season claims need source support too
+              // (live L4 claimed a March-June breeding season against a
+              // peak-breeding-season source). Disclosure only.
+              const monthCheck = checkMonthClaims(citedText, modelVisible);
+              if (monthCheck.warning) citedText += monthCheck.warning;
               const claimEvidence = mapClaimEvidence(citedText, modelVisible);
               if (safeResults.length > 0 && !/তথ্যসূত্র|https?:\/\//.test(citedText)) {
                 const srcLines = safeResults.slice(0, 5).map((r, i) => `${i + 1}. ${r.title} (${sourceLabel(r)})\n${r.url}`);
@@ -3769,6 +3921,8 @@ Deno.serve(async (req: Request) => {
                 claim_status: claimStatus,
                 factuality_flags: researchGuard.flags,
                 river_flags: riverCheck.flags,
+                month_flags: monthCheck.flags,
+                ...modelObs(),
                 claim_evidence: claimEvidence.map((c) => ({ claim: c.claim.slice(0, 200), supporting_sources: c.supportingSources })),
                 ...(citationCheck.invalidNumbers.length > 0 || citationCheck.unknownUrls.length > 0 || unsupportedCitations.length > 0
                   ? { citation_problems: [...citationCheck.invalidNumbers.map((n) => `invalid citation [${n}]`), ...citationCheck.unknownUrls.map((u) => `unknown URL ${u}`), ...unsupportedCitations.map((n) => `unsupported citation [${n}]`)] }
@@ -3787,7 +3941,11 @@ Deno.serve(async (req: Request) => {
               // The search worked but all cited-answer generation providers
               // failed or returned garbage. Return a clean Bengali message
               // with the search sources — never raw tool-call syntax.
-              const fallbackText = `ওয়েব সার্চ সফল হয়েছে কিন্তু সব AI প্রোভাইডার উত্তর তৈরি করতে ব্যর্থ হয়েছে। নিচের সোর্সগুলো প্রমাণিত তথ্য নয় — প্রতিটি দাবি UNVERIFIED; অনুগ্রহ করে নিজে তথ্য যাচাই করুন।\n\n${sourceAssessment.qualifiedSources.map((r, i) => {
+              // Phase 3D (B): sources-only UNVERIFIED — no factual claim
+              // beyond the qualified sources, and no small-model answer.
+              const fallbackText = `${hardOrResearch
+                ? "ওয়েব সার্চ সফল হয়েছে কিন্তু যাচাইযোগ্য উত্তর তৈরি করা যায়নি — বড় model ব্যর্থ হওয়ায় ছোট model দিয়ে অনুমানভিত্তিক উত্তর দেওয়া হয়নি।"
+                : "ওয়েব সার্চ সফল হয়েছে কিন্তু সব AI প্রোভাইডার উত্তর তৈরি করতে ব্যর্থ হয়েছে।"} নিচের সোর্সগুলো প্রমাণিত তথ্য নয় — প্রতিটি দাবি UNVERIFIED; অনুগ্রহ করে নিজে তথ্য যাচাই করুন।\n\n${sourceAssessment.qualifiedSources.map((r, i) => {
                 const meta = qualifiedMetaByUrl.get(r.url);
                 const label = meta ? sourceDisplayLabel(meta.tier, meta.kind, r.published_date) : "তারিখ অজানা";
                 return `${i + 1}. ${r.title} (${label})\n${r.url}`;
@@ -3797,6 +3955,9 @@ Deno.serve(async (req: Request) => {
                 reply: fallbackText,
                 provider: result.provider,
                 model: result.model,
+                error_code: "research_answer_unavailable",
+                claim_status: "UNVERIFIED",
+                ...modelObs(),
                 web_search_performed: true,
                 source_verification_status: sourceAssessment.status,
                 independent_source_count: sourceAssessment.independentSourceCount,
@@ -3945,10 +4106,17 @@ Deno.serve(async (req: Request) => {
       // never saw it; the vision flow returns an error instead of letting
       // that happen, so this flag is false whenever vision handled the request.
       const imageDropped = imageAttachments.length > 0 && !visionHandled && result.provider !== "gemini";
+      // Phase 3D (A): a hard plain answer generated by a non-hard model
+      // would be a downgrade; fail-closed makes this unreachable for
+      // Groq, recorded honestly if another provider produced it.
+      if (hardOrResearch && result.provider === "groq" && result.model !== s.model) {
+        modelDowngraded = true;
+      }
       return json({
         reply: replyText,
         provider: result.provider,
         model: result.model,
+        ...modelObs(),
         truncated: stillTruncated,
         scientific_claim_corrected: scanResult.corrected,
         factuality_flags: factualityGuard.flags,

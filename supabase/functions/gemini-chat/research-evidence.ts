@@ -563,7 +563,7 @@ function redactSecretShapes(text: string): string {
   return (text ?? "")
     .replace(/eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g, "[redacted]")
     .replace(/Bearer\s+\S+/gi, "Bearer [redacted]")
-    .replace(/\b(?:gsk|sk|tvly)-[A-Za-z0-9_-]{8,}\b/g, "[redacted]")
+    .replace(/\b(?:gsk|sk|tvly)[-_][A-Za-z0-9_-]{8,}\b/g, "[redacted]")
     .replace(/\bsb_(?:secret|publishable)_[A-Za-z0-9_-]+\b/g, "[redacted]");
 }
 
@@ -1045,35 +1045,130 @@ export function mapClaimEvidence(reply: string, sources: EvidenceSource[]): Clai
   });
 }
 
-/** Words that are not river names (demonstratives, articles, quantifiers). */
+/** Words that are not river names (demonstratives, articles, quantifiers,
+ *  adjectives — Phase 3D: "নির্দিষ্ট নদীর" is an adjective phrase, not a
+ *  river called নির্দিষ্ট; that was a live false positive on 2026-12-12). */
 const NON_RIVER_WORDS = new Set([
   "এই", "সেই", "ওই", "একটি", "একটা", "কোনো", "সব", "প্রধান", "বড়", "ছোট",
+  "নির্দিষ্ট", "বিভিন্ন", "অন্যান্য", "কয়েকটি", "কয়েকটা", "সবগুলো", "প্রতিটি",
+  "মূল", "আসল", "নতুন", "পুরনো", "পুরানো", "বিখ্যাত", "গুরুত্বপূর্ণ",
+  // Subjects/common nouns that precede an unnamed "নদীতে" ("ইলিশ নদীতে
+  // প্রবেশ করে" names no river).
+  "ইলিশ", "মাছ", "পানি", "জল", "সাগর", "সমুদ্র", "উপকূল", "তারা", "এটি",
+  "এটা", "সেটা", "ওটা", "তিনি", "আমরা",
   "the", "a", "an", "this", "that", "these", "those", "some", "every", "main",
 ]);
 
+/** Joined "Xনদী" tokens that are NOT river names (generic nouns). */
+const JOINED_RIVER_EXCLUSIONS = new Set(["উপনদী", "শাখানদী"]);
+
+/** Normalise a list item / joined token to the river name it denotes, or
+ *  null when it cannot be a river name. Joined forms keep the full
+ *  "Xনদী" spelling ("চন্দ্রনদী"); genitive endings are stripped. */
+function riverNameFromToken(token: string): string | null {
+  const t = (token ?? "").replace(/^\*+|\*+$/g, "");
+  if (!t || NON_RIVER_WORDS.has(t.toLowerCase())) return null;
+  if (/^নদী/.test(t)) return null; // the river word itself is not a name
+  const joined = t.match(/^([\u0980-\u09FF]{2,})নদী(তে|র|পথ|গুলো|গুলোতে)?$/);
+  if (joined) {
+    const name = joined[1] + "নদী";
+    if (JOINED_RIVER_EXCLUSIONS.has(name)) return null;
+    if (NON_RIVER_WORDS.has(joined[1])) return null;
+    return name;
+  }
+  // A locative ending ("উত্তরে নদী সম্পর্কে" — boilerplate, not a name)
+  // is never a bare river name.
+  if (/ে$/.test(t)) return null;
+  if (/^[\u0980-\u09FF]{2,}$/.test(t)) {
+    // Strip a genitive ending ("চন্দ্রনদীর" handled above; "মেঘনার" -> "মেঘনা"
+    // only when the stem stays >= 2 chars and the token is not itself a
+    // known name shape). Keep it conservative: only "র" after a vowel sign.
+    return t;
+  }
+  if (/^[A-Z][a-z]{2,}$/.test(t)) return t;
+  return null;
+}
+
 /**
- * Find river names mentioned in a reply, word by word:
+ * Find river names mentioned in a reply:
  *  - Bangla: the word before "নদী" / "নদীপথ" / "নদীতে" (e.g. "মেঘনা নদী",
- *    "কাবুল নদীপথ"). A word that merely CONTAINS "নদী" (e.g. "উপনদী",
- *    tributary) is not a river name and is skipped.
- *  - English: the capitalised word before "River"/"river" (e.g. "Meghna River").
+ *    "কাবুল নদীপথ").
+ *  - Joined forms "Xনদী" as one token (e.g. "চন্দ্রনদী", "শ্রীনদী",
+ *    "চন্দ্রনদীর সংযোগস্থল"). Generic nouns ("উপনদী", tributary) excluded.
+ *  - Comma lists ending in a river word (Phase 3D, live L4 miss):
+ *    "মেঘনা, সাপদা, চন্দ্রনদী, শ্রীনদী, সাগরদিয়া, এবং ফেনী নদী" — every
+ *    list item is a river claim, not only the last one before "নদী".
+ *  - Confluence constructions "X ও Y-এর সংযোগস্থল" (both X and Y) and
+ *    English "confluence of X and Y".
+ *  - English: the capitalised word before "River"/"river" (e.g. "Meghna River"),
+ *    including comma lists ("Meghna, Padma and Jamuna rivers").
  * Returns deduped names. A name is only a name — whether it is true for the
  * claim is decided by checkRiverClaims against the sources.
  */
 export function extractRiverMentions(reply: string): string[] {
+  const text = reply ?? "";
   const found: string[] = [];
-  const words = (reply ?? "").split(/[\s,;:."'()[\]{}<>।!?…]+/).filter(Boolean);
-  for (let i = 0; i < words.length; i++) {
-    const w = words[i];
-    const isBanglaRiverWord = /^নদী/.test(w);
-    const isEnglishRiverWord = /^rivers?$/i.test(w) && i > 0 && /^[A-Z]/.test(words[i - 1]);
-    if (!isBanglaRiverWord && !isEnglishRiverWord) continue;
-    const name = words[i - 1];
-    if (!name || NON_RIVER_WORDS.has(name.toLowerCase())) continue;
-    // Bangla: the name must be a Bangla word; English: a capitalised word.
-    if (isBanglaRiverWord && !/^[\u0980-\u09FF]{2,}$/.test(name)) continue;
-    if (isEnglishRiverWord && !/^[A-Z][a-z]{2,}$/.test(name)) continue;
-    if (!found.includes(name)) found.push(name);
+  const add = (name: string | null) => {
+    if (name && !found.includes(name)) found.push(name);
+  };
+  // Tokenise keeping commas as their own tokens so list structure survives.
+  const tokens = text
+    .replace(/,/g, " , ")
+    .split(/[\s;:."'()[\]{}<>।!?…*]+/)
+    .filter(Boolean);
+  const isBanglaRiverWord = (w: string) => /^নদী/.test(w) && !JOINED_RIVER_EXCLUSIONS.has(w.replace(/(তে|র|পথ|গুলো|গুলোতে)$/, ""));
+  for (let i = 0; i < tokens.length; i++) {
+    const w = tokens[i];
+    // Joined form as a standalone token ("চন্দ্রনদী", "শ্রীনদীতে").
+    if (/^[\u0980-\u09FF]{2,}নদী(তে|র|পথ|গুলো|গুলোতে)?$/.test(w) && !/^নদী/.test(w)) {
+      add(riverNameFromToken(w));
+      continue;
+    }
+    const banglaAnchor = isBanglaRiverWord(w);
+    const englishAnchor = /^rivers?$/i.test(w) && i > 0 && /^[A-Z]/.test(tokens[i - 1]);
+    if (!banglaAnchor && !englishAnchor) continue;
+    if (i === 0) continue;
+    const name = riverNameFromToken(tokens[i - 1]);
+    if (!name) continue;
+    if (banglaAnchor && !/^[\u0980-\u09FF]/.test(name)) continue;
+    if (englishAnchor && !/^[A-Z]/.test(name)) continue;
+    add(name);
+    // Comma-list walk backwards from the anchor name:
+    //   "A, B, এবং C নদী" / "A, B and C rivers"
+    let k = i - 1;
+    for (;;) {
+      // "..., X" directly before current item
+      if (tokens[k - 1] === "," && tokens[k - 2]) {
+        const item = riverNameFromToken(tokens[k - 2]);
+        if (!item) break;
+        add(item);
+        k = k - 2;
+        continue;
+      }
+      // "X এবং/ও/and <current>" (with or without a comma before the
+      // connector: "সাগরদিয়া, এবং ফেনী" and "কাবুল এবং ফেনী" both occur)
+      if (tokens[k - 1] === "এবং" || tokens[k - 1] === "ও" || /^and$/i.test(tokens[k - 1] ?? "")) {
+        const itemIdx = tokens[k - 2] === "," ? k - 3 : k - 2;
+        const item = tokens[itemIdx] ? riverNameFromToken(tokens[itemIdx]) : null;
+        if (!item) break;
+        add(item);
+        k = itemIdx;
+        continue;
+      }
+      break;
+    }
+  }
+  // Confluence constructions: "X ও Y-এর সংযোগস্থল" / "X ও Yর সংযোগস্থল".
+  const confRe = /([\u0980-\u09FF]{2,})\s+ও\s+([\u0980-\u09FF]{2,}?)(?:ের|র)\s+সংযোগস্থল/g;
+  let m: RegExpExecArray | null;
+  while ((m = confRe.exec(text)) !== null) {
+    add(riverNameFromToken(m[1]));
+    add(riverNameFromToken(m[2]));
+  }
+  const confEnRe = /confluence of ([A-Z][a-z]{2,}) and ([A-Z][a-z]{2,})/g;
+  while ((m = confEnRe.exec(text)) !== null) {
+    add(m[1]);
+    add(m[2]);
   }
   return found;
 }
@@ -1123,6 +1218,24 @@ const RIVER_NAME_ALIASES: Record<string, string[]> = {
   "surma": ["সুরমা"],
   "কুশিয়ারা": ["kushiyara"],
   "kushiyara": ["কুশিয়ারা"],
+  // Phase 3D: correct transliterations must not false-flag (live L4:
+  // আয়েয়ারওয়াদি was flagged although the ScienceDirect source is about
+  // the Ayeyarwady River).
+  "আয়েয়ারওয়াদি": ["ayeyarwady", "irrawaddy"],
+  "ayeyarwady": ["আয়েয়ারওয়াদি"],
+  "irrawaddy": ["আয়েয়ারওয়াদি"],
+  "ফেনী": ["feni"],
+  "feni": ["ফেনী"],
+  "তেঁতুলিয়া": ["tentulia"],
+  "কর্ণফুলী": ["karnafuli", "karnaphuli"],
+  "karnafuli": ["কর্ণফুলী"],
+  "karnaphuli": ["কর্ণফুলী"],
+  "হালদা": ["halda"],
+  "halda": ["হালদা"],
+  "পায়রা": ["payra"],
+  "payra": ["পায়রা"],
+  "মহানদী": ["mahanadi"],
+  "mahanadi": ["মহানদী"],
 };
 
 export function checkRiverClaims(reply: string, sources: EvidenceSource[]): RiverCheckResult {
@@ -1145,4 +1258,280 @@ export function checkRiverClaims(reply: string, sources: EvidenceSource[]): Rive
     flags.map((f) => `- ${f.detail}`).join("\n") +
     "\nযাচাই না করে এগুলো সত্য হিসেবে গ্রহণ করবেন না।";
   return { flags, warning };
+}
+
+// ---------- Phase 3D (C): month/season claim guard ----------
+// Live L4 (2026-12-12, v37): the reply claimed the hilsa breeding season
+// is "মার্চ থেকে জুন" although a qualified peak-breeding-season paper was
+// among the sources. No deterministic check existed for month claims.
+// Rule (fail-closed, disclosure only, like the river guard): every month
+// named in the reply must appear — by Bangla name or English alias — in at
+// least one qualified source's url/title/content. An unsupported month is
+// flagged UNVERIFIED. The guard NEVER asserts the correct season itself;
+// presence in a source is not proof, only absence is flagged.
+//
+// False-positive care:
+// - Bangla month stems match with a small suffix whitelist (ে/র/তে/য়/য়ে
+//   after vowel-ending months) so "জুনে" matches but "মেয়ে" (girl) does
+//   not match "মে".
+// - English months must be capitalised ("May" the month, not "may" the
+//   verb) and support is checked with word boundaries so "oct" inside
+//   "doctor" cannot support October.
+
+export interface MonthClaimFlag {
+  /** Month name as written in the reply (first occurrence). */
+  month: string;
+  detail: string;
+}
+
+export interface MonthCheckResult {
+  flags: MonthClaimFlag[];
+  warning: string | null;
+}
+
+/** [Bangla spellings, English spellings] per month, January first. */
+const MONTH_ALIASES: Array<{ bn: string[]; en: string[] }> = [
+  { bn: ["জানুয়ারি", "জানুয়ারী"], en: ["january", "jan"] },
+  { bn: ["ফেব্রুয়ারি", "ফেব্রুয়ারী"], en: ["february", "feb"] },
+  { bn: ["মার্চ"], en: ["march", "mar"] },
+  { bn: ["এপ্রিল"], en: ["april", "apr"] },
+  { bn: ["মে"], en: ["may"] },
+  { bn: ["জুন"], en: ["june", "jun"] },
+  { bn: ["জুলাই"], en: ["july", "jul"] },
+  { bn: ["আগস্ট"], en: ["august", "aug"] },
+  { bn: ["সেপ্টেম্বর"], en: ["september", "sep", "sept"] },
+  { bn: ["অক্টোবর"], en: ["october", "oct"] },
+  { bn: ["নভেম্বর"], en: ["november", "nov"] },
+  { bn: ["ডিসেম্বর"], en: ["december", "dec"] },
+];
+
+export interface MonthMention {
+  /** 1-12. */
+  month: number;
+  /** As written in the reply. */
+  text: string;
+}
+
+/** Every distinct month named in the reply (Bangla or English), in order. */
+export function extractMonthMentions(reply: string): MonthMention[] {
+  const text = reply ?? "";
+  const found = new Map<number, string>();
+  MONTH_ALIASES.forEach((aliases, idx) => {
+    const month = idx + 1;
+    for (const bn of aliases.bn) {
+      // Stem + optional inflection suffix, not preceded by a Bangla letter.
+      // "য়ে" is allowed only after vowel-ending months (জুলাইয়ে) so that
+      // "মেয়ে" never matches "মে".
+      const vowelEnding = /[ািীুূেৈোৌ]$/.test(bn) || bn.endsWith("ই");
+      const suffix = vowelEnding ? "(?:য়ে|য়|তে|র|ে)?" : "(?:তে|র|ে)?";
+      const re = new RegExp(`(?<![\\u0980-\\u09FF])(${bn})${suffix}(?![\\u0980-\\u09FF])`);
+      const m = text.match(re);
+      if (m) {
+        if (!found.has(month)) found.set(month, m[1]);
+        break;
+      }
+    }
+    if (found.has(month)) return;
+    for (const en of aliases.en) {
+      const cap = en.charAt(0).toUpperCase() + en.slice(1);
+      const re = new RegExp(`\\b(${cap})\\b`);
+      const m = text.match(re);
+      if (m) {
+        found.set(month, m[1]);
+        break;
+      }
+    }
+  });
+  return [...found.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .map(([month, text]) => ({ month, text }));
+}
+
+function monthSupported(month: number, haystack: string): boolean {
+  const aliases = MONTH_ALIASES[month - 1];
+  if (!aliases) return false;
+  for (const bn of aliases.bn) {
+    // Boundary-aware: "মে" inside "মেঘনা" must not support May.
+    const vowelEnding = /[ািীুূেৈোৌ]$/.test(bn) || bn.endsWith("ই");
+    const suffix = vowelEnding ? "(?:য়ে|য়|তে|র|ে)?" : "(?:তে|র|ে)?";
+    if (new RegExp(`(?<![\\u0980-\\u09FF])${bn}${suffix}(?![\\u0980-\\u09FF])`).test(haystack)) return true;
+  }
+  for (const en of aliases.en) {
+    if (new RegExp(`\\b${en}\\b`).test(haystack)) return true;
+  }
+  return false;
+}
+
+export function checkMonthClaims(reply: string, sources: EvidenceSource[]): MonthCheckResult {
+  const haystack = (sources ?? [])
+    .map((s) => `${s.url ?? ""} ${s.title ?? ""} ${s.content ?? ""}`)
+    .join("\n")
+    .toLowerCase();
+  const flags: MonthClaimFlag[] = [];
+  for (const mention of extractMonthMentions(reply ?? "")) {
+    if (monthSupported(mention.month, haystack)) continue;
+    flags.push({
+      month: mention.text,
+      detail: `‘${mention.text}’ মাসের উল্লেখ কোনো প্রদত্ত উৎসে পাওয়া যায়নি — এই সময়-সংক্রান্ত দাবিটি যাচাই করা হয়নি।`,
+    });
+  }
+  if (flags.length === 0) return { flags: [], warning: null };
+  const warning =
+    "\n\nসতর্কতা: এই উত্তরে মাস/মৌসুম সম্পর্কে নিচের দাবিগুলো যাচাই করা হয়নি:\n" +
+    flags.map((f) => `- ${f.detail}`).join("\n") +
+    "\nযাচাই না করে এগুলো সত্য হিসেবে গ্রহণ করবেন না।";
+  return { flags, warning };
+}
+
+// ---------- Phase 3D (A+B): model downgrade observability + fail-closed
+// hard/research model policy ----------
+// Live L4 (2026-12-12, v37): route was hard (shouldSearchWeb => hard), so
+// the answer should have come from the big model, yet the final model was
+// the fast 20B — a silent fallback downgrade, and the response carried no
+// reason. MD chose fail-closed (option 1): a hard/research answer is never
+// generated by the small model; one transient retry of the big model is
+// allowed, then a sources-only UNVERIFIED answer. These pure helpers hold
+// the retry decision and the evidence fields so both are unit-testable
+// without live provider calls.
+
+export interface ModelFailure {
+  stage: "initial" | "followup";
+  status: number;
+  message: string;
+}
+
+export interface ModelObservability {
+  route: "simple" | "hard";
+  initial_model: string | null;
+  followup_model: string | null;
+  /** Stage-prefixed, redacted failure reasons, or null when none. */
+  fallback_reason: string | null;
+  /** True only when a hard/research answer was generated by a model other
+   *  than the route's hard model (must stay false under fail-closed). */
+  downgraded: boolean;
+}
+
+export function buildModelObservability(input: {
+  route: "simple" | "hard";
+  initialModel: string | null;
+  followupModel: string | null;
+  initialFailure: ModelFailure | null;
+  followupFailure: ModelFailure | null;
+  downgraded: boolean;
+}): ModelObservability {
+  const describe = (f: ModelFailure | null): string | null => {
+    if (!f) return null;
+    const msg = redactSecretShapes(String(f.message ?? ""))
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 200);
+    return `${f.stage}: status ${f.status}${msg ? ` — ${msg}` : ""}`;
+  };
+  const reasons = [describe(input.initialFailure), describe(input.followupFailure)]
+    .filter((r): r is string => r !== null);
+  return {
+    route: input.route,
+    initial_model: input.initialModel,
+    followup_model: input.followupModel,
+    fallback_reason: reasons.length ? reasons.join("; ") : null,
+    downgraded: input.downgraded,
+  };
+}
+
+/** Longest Retry-After wait allowed for the one hard-model retry. */
+export const HARD_RETRY_MAX_WAIT_SECONDS = 15;
+/** Request-age budget: a retry may only start if wait + reserve for the
+ *  retried call still fits inside this budget from request start. */
+export const HARD_RETRY_DEADLINE_MS = 75_000;
+export const HARD_RETRY_RESERVE_MS = 25_000;
+
+/**
+ * Parse a provider Retry-After hint (seconds) from an error message.
+ * Groq formats: "try again in 6.6525s" / "try again in 4m16.608s".
+ * Returns 0 when no valid hint within the cap exists — an absent or
+ * unreasonably long hint means NO retry (never guess a wait).
+ */
+export function parseRetryAfterSeconds(message: string, capSeconds = HARD_RETRY_MAX_WAIT_SECONDS): number {
+  const msg = message ?? "";
+  const minute = msg.match(/try again in (\d+)m([\d.]+)s/i);
+  if (minute) {
+    const value = Number(minute[1]) * 60 + Number(minute[2]);
+    return Number.isFinite(value) && value > 0 && value <= capSeconds ? Math.ceil(value) : 0;
+  }
+  const seconds = msg.match(/try again in ([\d.]+)s/i);
+  if (!seconds) return 0;
+  const value = Number(seconds[1]);
+  return Number.isFinite(value) && value > 0 && value <= capSeconds ? Math.ceil(value) : 0;
+}
+
+export interface HardRetryDecision {
+  retry: boolean;
+  waitSeconds: number;
+  reason: string;
+}
+
+/**
+ * The one-retry rule for the hard model (Phase 3D B, fail-closed):
+ * retry exactly once, only on a transient failure (429/503) carrying a
+ * valid short Retry-After, and only while the request deadline budget
+ * still fits the wait plus a reserve for the retried call. Anything else
+ * (non-transient, no/long Retry-After, deadline risk, already retried)
+ * means no retry — the caller then fails closed (sources-only for
+ * research, honest error otherwise), never a small-model answer.
+ */
+export function decideHardModelRetry(input: {
+  status: number;
+  message: string;
+  elapsedMs: number;
+  alreadyRetried: boolean;
+}): HardRetryDecision {
+  if (input.alreadyRetried) {
+    return { retry: false, waitSeconds: 0, reason: "already_retried" };
+  }
+  if (input.status !== 429 && input.status !== 503) {
+    return { retry: false, waitSeconds: 0, reason: "non_transient_status" };
+  }
+  const waitSeconds = parseRetryAfterSeconds(input.message);
+  if (waitSeconds <= 0) {
+    return { retry: false, waitSeconds: 0, reason: "no_valid_retry_after" };
+  }
+  if (input.elapsedMs + waitSeconds * 1000 + HARD_RETRY_RESERVE_MS > HARD_RETRY_DEADLINE_MS) {
+    return { retry: false, waitSeconds: 0, reason: "deadline_budget" };
+  }
+  return { retry: true, waitSeconds, reason: "transient_with_retry_after" };
+}
+
+/**
+ * Which Groq models may generate the initial answer, in order.
+ * Phase 3D (B, fail-closed): hard/research = the hard model ONLY (one
+ * transient retry of the same model is decided separately). Simple route
+ * keeps the existing fast-first two-model fallback unchanged.
+ */
+export function planInitialModels(input: {
+  route: "simple" | "hard";
+  hardOrResearch: boolean;
+  hardModel: string;
+  fastModel: string;
+}): string[] {
+  const first = input.route === "simple" ? input.fastModel : input.hardModel;
+  if (input.hardOrResearch) return [input.hardModel];
+  const second = input.route === "simple" ? input.hardModel : input.fastModel;
+  return first === second ? [first] : [first, second];
+}
+
+/**
+ * Which Groq models may generate the research follow-up answer, in order.
+ * Hard/research: the hard model only — never the small model, whatever
+ * model produced the initial turn. Otherwise: initial model first, then
+ * the other Groq model (existing behaviour).
+ */
+export function planFollowupGroqModels(input: {
+  hardOrResearch: boolean;
+  hardModel: string;
+  initialModel: string;
+  fastModel: string;
+}): string[] {
+  if (input.hardOrResearch) return [input.hardModel];
+  const other = input.initialModel === input.fastModel ? input.hardModel : input.fastModel;
+  return other === input.initialModel ? [input.initialModel] : [input.initialModel, other];
 }
