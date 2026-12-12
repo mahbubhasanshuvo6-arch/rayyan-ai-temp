@@ -49,6 +49,7 @@
 import { createClient, type SupabaseClient } from "npm:@supabase/supabase-js@2.57.4";
 import { assessResearchSources, fallbackOutputTokens, isBlockedAdultHost, parseRateLimitRetrySeconds, researchTrustTier, shouldSearchWeb, sourceKind } from "./chat-policy.ts";
 import { buildInsufficientWarning, buildModelObservability, buildResearchObservability, buildSearchQueries, checkMonthClaims, checkPlainAnswerFactuality, checkRiverClaims, decideHardModelRetry, claimStatusForReply, countRejectionReasons, downgradeVerifiedText, findUnsupportedCitations, mapClaimEvidence, mergeSearchResults, planFollowupGroqModels, planInitialModels, MODEL_VISIBLE_SOURCES, modelVisibleSources, shouldRetrySearch, sourceDisplayLabel, translateSearchTerms, truncateText, validateCitations, type ModelFailure } from "./research-evidence.ts";
+import { shouldVerifySemantically, verifyClaims } from "./semantic-verifier.ts";
 // Direct outbound page fetching is intentionally disabled until DNS pinning or a
 // trusted outbound proxy is implemented. Tavily search-result snippets remain enabled.
 
@@ -3900,6 +3901,56 @@ Deno.serve(async (req: Request) => {
               // peak-breeding-season source). Disclosure only.
               const monthCheck = checkMonthClaims(citedText, modelVisible);
               if (monthCheck.warning) citedText += monthCheck.warning;
+              // Phase 4C: Semantic Verifier — hard research only, one
+              // batched Groq 120b judge call, fail-closed. Judge failure
+              // never loses the answer: claims stay UNVERIFIED and the
+              // failure is reported in observability fields. Overall
+              // status is never VERIFIED (SUPPORTED_BY_SOURCES at best).
+              let semanticVerification: Record<string, unknown> | null = null;
+              if (shouldVerifySemantically({
+                route: hardOrResearch ? "hard" : chatRoute,
+                webSearchPerformed: true,
+                qualifiedSourceCount: sourceAssessment.qualifiedSources.length,
+              })) {
+                const judgeStart = Date.now();
+                let judgeUsage = { pt: 0, ct: 0, total: 0 };
+                const judge = async (prompt: string): Promise<string> => {
+                  const jr = await callGroq(
+                    "openai/gpt-oss-120b",
+                    "You are a strict claim verifier. Reply with ONLY the JSON array requested.",
+                    [{ role: "user", content: prompt }],
+                    0,
+                    1024,
+                  );
+                  judgeUsage = { pt: jr.pt, ct: jr.ct, total: jr.total };
+                  return jr.text;
+                };
+                const verification = await verifyClaims(citedText, modelVisible, judge, { timeoutMs: 20000 });
+                const flaggedClaims = verification.claims.filter(
+                  (c) => c.status === "CONTRADICTED" || c.status === "UNSUPPORTED",
+                );
+                if (flaggedClaims.length > 0) {
+                  citedText += "\n\nসতর্কতা: নিচের দাবিগুলো প্রদত্ত উৎস দ্বারা সমর্থিত হয়নি বা উৎসের সঙ্গে সাংঘর্ষিক:\n" +
+                    flaggedClaims.map((c) => `- [${c.status}] ${c.claim.slice(0, 160)}`).join("\n") +
+                    "\nযাচাই না করে এগুলো সত্য হিসেবে গ্রহণ করবেন না।";
+                }
+                semanticVerification = {
+                  overall_status: verification.overall,
+                  verification_status: verification.verificationStatus,
+                  counts: verification.counts,
+                  claims_beyond_cap: verification.claimsBeyondCap,
+                  judge_model: "openai/gpt-oss-120b",
+                  judge_failure_reason: verification.judgeFailureReason,
+                  judge_latency_ms: Date.now() - judgeStart,
+                  judge_usage: judgeUsage,
+                  claims: verification.claims.map((c) => ({
+                    claim: c.claim.slice(0, 200),
+                    status: c.status,
+                    evidence_sources: c.evidenceSources,
+                  })),
+                };
+                void logUsage(supabase, "groq", "openai/gpt-oss-120b", "semantic_verify", judgeUsage.pt, judgeUsage.ct, judgeUsage.total, verification.verificationStatus === "unavailable" ? "error" : "success", verification.judgeFailureReason, userId, ownerLabel);
+              }
               const claimEvidence = mapClaimEvidence(citedText, modelVisible);
               if (safeResults.length > 0 && !/তথ্যসূত্র|https?:\/\//.test(citedText)) {
                 const srcLines = safeResults.slice(0, 5).map((r, i) => `${i + 1}. ${r.title} (${sourceLabel(r)})\n${r.url}`);
@@ -3922,6 +3973,7 @@ Deno.serve(async (req: Request) => {
                 factuality_flags: researchGuard.flags,
                 river_flags: riverCheck.flags,
                 month_flags: monthCheck.flags,
+                ...(semanticVerification ? { semantic_verification: semanticVerification } : {}),
                 ...modelObs(),
                 claim_evidence: claimEvidence.map((c) => ({ claim: c.claim.slice(0, 200), supporting_sources: c.supportingSources })),
                 ...(citationCheck.invalidNumbers.length > 0 || citationCheck.unknownUrls.length > 0 || unsupportedCitations.length > 0
