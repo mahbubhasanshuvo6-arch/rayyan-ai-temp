@@ -1056,6 +1056,14 @@ const NON_RIVER_WORDS = new Set([
   // প্রবেশ করে" names no river).
   "ইলিশ", "মাছ", "পানি", "জল", "সাগর", "সমুদ্র", "উপকূল", "তারা", "এটি",
   "এটা", "সেটা", "ওটা", "তিনি", "আমরা",
+  // Phase 4A (live v38 false positives): interrogatives ("কোন নদী দিয়ে"
+  // flagged a river called কোন), adverbs ("আবার নদীর দিকে"), and
+  // postpositions/conjunctions that can precede an unnamed নদী.
+  "কোন", "কী", "কে", "কারা", "কখন", "কোথায়", "কেন", "কীভাবে",
+  "আবার", "এখন", "তখন", "এখানে", "সেখানে", "যেখানে", "ইত্যাদি",
+  "দিয়ে", "থেকে", "পর্যন্ত", "মধ্যে", "জন্য", "সাথে", "সঙ্গে",
+  "এবং", "আর", "তবে", "কিন্তু", "যেমন", "না", "নয়",
+  "তাদের", "আমাদের", "তোমাদের", "যাদের",
   "the", "a", "an", "this", "that", "these", "those", "some", "every", "main",
 ]);
 
@@ -1065,10 +1073,24 @@ const JOINED_RIVER_EXCLUSIONS = new Set(["উপনদী", "শাখানদ�
 /** Normalise a list item / joined token to the river name it denotes, or
  *  null when it cannot be a river name. Joined forms keep the full
  *  "Xনদী" spelling ("চন্দ্রনদী"); genitive endings are stripped. */
+/** Phase 4A: inflection suffixes stripped before the stopword check, so
+ *  "মাছগুলো" is recognised as মাছ (live v38 false positive) and "তাদের"
+ *  as তারা. Longest first. Only the stopword test uses the stem; a real
+ *  name keeps its original spelling. */
+const RIVER_TOKEN_SUFFIXES = ["গুলোতে", "গুলোর", "গুলো", "দের", "টা", "টি", "কে"];
+
 function riverNameFromToken(token: string): string | null {
   const t = (token ?? "").replace(/^\*+|\*+$/g, "");
   if (!t || NON_RIVER_WORDS.has(t.toLowerCase())) return null;
+  for (const suffix of RIVER_TOKEN_SUFFIXES) {
+    if (t.length > suffix.length && t.endsWith(suffix)) {
+      const stem = t.slice(0, -suffix.length);
+      if (NON_RIVER_WORDS.has(stem.toLowerCase())) return null;
+      break;
+    }
+  }
   if (/^নদী/.test(t)) return null; // the river word itself is not a name
+  if (/^rivers?$/i.test(t)) return null; // Phase 4A: "Meghna River and Padma River" list-walk took "River" as a name
   const joined = t.match(/^([\u0980-\u09FF]{2,})নদী(তে|র|পথ|গুলো|গুলোতে)?$/);
   if (joined) {
     const name = joined[1] + "নদী";
@@ -1128,14 +1150,29 @@ export function extractRiverMentions(reply: string): string[] {
     const englishAnchor = /^rivers?$/i.test(w) && i > 0 && /^[A-Z]/.test(tokens[i - 1]);
     if (!banglaAnchor && !englishAnchor) continue;
     if (i === 0) continue;
-    const name = riverNameFromToken(tokens[i - 1]);
+    let anchorIdx = i - 1;
+    let name = riverNameFromToken(tokens[anchorIdx]);
+    if (!name && banglaAnchor) {
+      // Phase 4A recall: "পশুর, মধুমতি, গোরাই ইত্যাদি ছোট নদী" — an
+      // adjective (ছোট/বড়/প্রধান) and/or ইত্যাদি sits between the comma
+      // list and the anchor, which used to stop the walk entirely and let
+      // list names escape the guard. Step over ইত্যাদি + adjective, or a
+      // bare adjective after a comma list, then walk as usual.
+      if (tokens[anchorIdx - 1] === "ইত্যাদি" && tokens[anchorIdx - 2]) {
+        anchorIdx = anchorIdx - 2;
+        name = riverNameFromToken(tokens[anchorIdx]);
+      } else if (tokens[anchorIdx - 2] === "," && tokens[anchorIdx - 1]) {
+        anchorIdx = anchorIdx - 1;
+        name = riverNameFromToken(tokens[anchorIdx]);
+      }
+    }
     if (!name) continue;
     if (banglaAnchor && !/^[\u0980-\u09FF]/.test(name)) continue;
     if (englishAnchor && !/^[A-Z]/.test(name)) continue;
     add(name);
     // Comma-list walk backwards from the anchor name:
     //   "A, B, এবং C নদী" / "A, B and C rivers"
-    let k = i - 1;
+    let k = anchorIdx;
     for (;;) {
       // "..., X" directly before current item
       if (tokens[k - 1] === "," && tokens[k - 2]) {
