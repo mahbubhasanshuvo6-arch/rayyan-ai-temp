@@ -233,6 +233,77 @@ export function excerptMatchesQuery(content: string, query: string): boolean {
   return tokens.some((t) => hay.includes(t));
 }
 
+// ---------- Phase 3C (F2 fix): bilingual relevance gate ----------
+// Live L4 re-test (2026-12-12): Phase 3B F2 made the fallback search
+// queries English, but this gate still compared excerpts against the raw
+// Bangla question only — so an English institutional excerpt (nature.com,
+// Tier A) was rejected as irrelevant_excerpt for a pure-Bangla question.
+// The gate now ALSO accepts an excerpt that matches the question's English
+// search terms (translateSearchTerms output, passed in by the caller so
+// this module stays free of the translation dictionary).
+//
+// Generic-word guard (hard requirement): an irrelevant English excerpt
+// must not pass merely because a common word matches. English terms are
+// split into distinctive terms (entity/proper names: hilsa, tenualosa,
+// ilisha, bfri, liberation, ...) and generic terms (fish, national,
+// bangladesh, river, breeding, scientific, name, ...). The English side
+// passes only when:
+//   (a) at least one DISTINCTIVE term appears in the excerpt, or
+//   (b) EVERY English term appears (the all-generic query case, e.g.
+//       "Bangladesh national fish" — a relevant excerpt carries the full
+//       phrase; "Bangladesh national cricket" or "national fish of
+//       Thailand" each miss one term and fail).
+// A single generic match ("fish", "national") or a partial generic match
+// ("scientific name of the fish" for the hilsa question) never passes.
+// This is still only a negative control: tier, HTTPS, independence and
+// dedup rules in assessResearchSources are unchanged, and relevance alone
+// never proves a claim.
+const GENERIC_ENGLISH_RELEVANCE_TERMS = new Set([
+  "fish", "fisheries", "national", "bangladesh", "river", "breeding",
+  "season", "scientific", "name", "habitat", "migration", "distribution",
+  "taxonomy", "species", "history", "government", "ministry", "department",
+  "university", "institute", "research", "fruit", "animal", "flower",
+  "bird", "tree", "sport", "anthem", "language", "currency", "dress",
+  "symbol", "egg", "diet", "food", "habits", "life", "cycle", "behaviour",
+  "behavior", "ecosystem", "war", "archives", "doi", "gov", "bd",
+]);
+
+function englishTermAppears(haystackLower: string, term: string): boolean {
+  // Whole-token match with an optional plural suffix, so "river" matches
+  // "rivers" but "fish" does not match inside "fisheries"/"shellfish".
+  const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(?<![\\p{L}\\p{N}])${escaped}(?:e?s)?(?![\\p{L}\\p{N}])`, "u").test(haystackLower);
+}
+
+/**
+ * English-side relevance: does the excerpt match the question's English
+ * search terms under the generic-word guard described above?
+ * Returns false when there are no usable English terms.
+ */
+export function excerptMatchesEnglishTerms(content: string, englishTerms: string): boolean {
+  const terms = [...new Set(extractContentTokens(englishTerms ?? ""))];
+  if (terms.length === 0) return false;
+  const hay = (content ?? "").toLowerCase();
+  const matched = terms.filter((t) => englishTermAppears(hay, t));
+  if (matched.some((t) => !GENERIC_ENGLISH_RELEVANCE_TERMS.has(t))) return true;
+  return terms.length >= 2 && matched.length === terms.length;
+}
+
+/**
+ * Bilingual relevance: the original question tokens (existing behaviour,
+ * unchanged) OR the English search terms under the generic-word guard.
+ * Without englishTerms this is exactly excerptMatchesQuery.
+ */
+export function excerptMatchesBilingualQuery(
+  content: string,
+  query: string,
+  englishTerms?: string,
+): boolean {
+  if (excerptMatchesQuery(content, query)) return true;
+  if (!englishTerms || !englishTerms.trim()) return false;
+  return excerptMatchesEnglishTerms(content, englishTerms);
+}
+
 export type ResearchRejectionReason =
   | "malformed_url"
   | "non_https"
@@ -367,7 +438,7 @@ function publisherKeyFor(effectiveUrl: string, doi: string | null): string {
  *   (an HTTP URL with no HTTPS twin is still non_https; an untrusted HTTP
  *   host is now reported as untrusted_host, the more accurate reason).
  */
-export function assessResearchSources<T extends { url: string; content?: string; title?: string }>(sources: T[], query?: string) {
+export function assessResearchSources<T extends { url: string; content?: string; title?: string }>(sources: T[], query?: string, englishTerms?: string) {
   const qualifiedSources: T[] = [];
   const qualifiedMeta: Array<{
     url: string;
@@ -451,7 +522,10 @@ export function assessResearchSources<T extends { url: string; content?: string;
       reject(source, "thin_excerpt");
       continue;
     }
-    if (hasQuery && !excerptMatchesQuery(content, query as string)) {
+    // Phase 3C: bilingual gate — raw question tokens OR the question's
+    // English search terms (generic-word guard). Tier/HTTPS/independence
+    // rules above and below are unchanged.
+    if (hasQuery && !excerptMatchesBilingualQuery(content, query as string, englishTerms)) {
       reject(source, "irrelevant_excerpt");
       continue;
     }

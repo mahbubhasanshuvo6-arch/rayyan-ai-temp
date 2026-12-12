@@ -48,7 +48,7 @@
 
 import { createClient, type SupabaseClient } from "npm:@supabase/supabase-js@2.57.4";
 import { assessResearchSources, fallbackOutputTokens, isBlockedAdultHost, parseRateLimitRetrySeconds, researchTrustTier, shouldSearchWeb, sourceKind } from "./chat-policy.ts";
-import { buildInsufficientWarning, buildSearchQueries, checkPlainAnswerFactuality, checkRiverClaims, claimStatusForReply, countRejectionReasons, downgradeVerifiedText, findUnsupportedCitations, mapClaimEvidence, mergeSearchResults, MODEL_VISIBLE_SOURCES, modelVisibleSources, shouldRetrySearch, sourceDisplayLabel, truncateText, validateCitations } from "./research-evidence.ts";
+import { buildInsufficientWarning, buildResearchObservability, buildSearchQueries, checkPlainAnswerFactuality, checkRiverClaims, claimStatusForReply, countRejectionReasons, downgradeVerifiedText, findUnsupportedCitations, mapClaimEvidence, mergeSearchResults, MODEL_VISIBLE_SOURCES, modelVisibleSources, shouldRetrySearch, sourceDisplayLabel, translateSearchTerms, truncateText, validateCitations } from "./research-evidence.ts";
 // Direct outbound page fetching is intentionally disabled until DNS pinning or a
 // trusted outbound proxy is implemented. Tavily search-result snippets remain enabled.
 
@@ -3387,6 +3387,9 @@ Deno.serve(async (req: Request) => {
               }
             }
             // Tavily search runs only after the deterministic intent gate allows it.
+            // Phase 3C (observability): record every query actually sent so a
+            // failure is diagnosable from the response evidence alone.
+            const searchQueries: string[] = [String(toolReq.args.query)];
             const tav = await tavilySearch(String(toolReq.args.query));
             void logUsage(supabase, "tavily", "tavily-search", "web_search", 0, 0, 0, tav.ok ? "success" : "error", tav.error, userId, ownerLabel);
             if (!tav.ok) {
@@ -3410,7 +3413,15 @@ Deno.serve(async (req: Request) => {
             // response to an empty first search.
             let searchAttempts = 1;
             let allSearchResults = filterTavilyResults(tav.results);
-            let sourceAssessment = assessResearchSources(allSearchResults, message);
+            // Phase 3C (F2 fix): bilingual relevance gate. The English
+            // search terms of the Bangla question are passed alongside the
+            // raw message, so an English institutional excerpt is no longer
+            // rejected as irrelevant merely for lacking Bangla tokens
+            // (live L4: nature.com Tier A was rejected this way). The
+            // generic-word guard in chat-policy.ts keeps a lone common
+            // word ("fish", "national") from qualifying an excerpt.
+            const englishSearchTerms = translateSearchTerms(message);
+            let sourceAssessment = assessResearchSources(allSearchResults, message, englishSearchTerms);
             // Phase 3B (F2): bilingual fallback queries — for a Bangla
             // question the English translation (and a source-hinted English
             // variant) rank institutional sources better than Bangla
@@ -3421,11 +3432,12 @@ Deno.serve(async (req: Request) => {
               if (!shouldRetrySearch(sourceAssessment.sufficient, searchAttempts)) break;
               searchAttempts += 1;
               const depth = searchAttempts >= 3 ? "advanced" : "basic";
+              searchQueries.push(fallbackQuery);
               const ftav = await tavilySearch(fallbackQuery, 8, depth);
               void logUsage(supabase, "tavily", "tavily-search", "web_search", 0, 0, 0, ftav.ok ? "success" : "error", ftav.error, userId, ownerLabel);
               if (!ftav.ok) continue;
               allSearchResults = mergeSearchResults(allSearchResults, filterTavilyResults(ftav.results));
-              sourceAssessment = assessResearchSources(allSearchResults, message);
+              sourceAssessment = assessResearchSources(allSearchResults, message, englishSearchTerms);
             }
             if (!sourceAssessment.sufficient) {
               const rejectionCounts = countRejectionReasons(sourceAssessment.rejectedReasons);
@@ -3451,6 +3463,10 @@ Deno.serve(async (req: Request) => {
                 qualifiedCount: sourceAssessment.qualifiedSources.length,
                 rejectionCounts,
               });
+              // Phase 3C (observability): exact queries sent + each
+              // source's specific rejection reason, so the next failure
+              // is diagnosable from evidence (redacted/capped helper).
+              const observability = buildResearchObservability(searchQueries, sourceAssessment.rejectedReasons);
               return json({
                 reply: warning + (leadSources.length ? "\n\nঅনুসন্ধানের সূত্র:\n" + leadSources.map((r, i) => String(i + 1) + ". " + r.title + " (" + r.label + ")\n" + r.url).join("\n\n") : ""),
                 error_code: "research_evidence_insufficient",
@@ -3458,6 +3474,8 @@ Deno.serve(async (req: Request) => {
                 source_verification_status: sourceAssessment.status,
                 independent_source_count: sourceAssessment.independentSourceCount,
                 sources: leadSources,
+                search_queries: observability.search_queries,
+                rejected_sources: observability.rejected_sources,
               });
             }
             // Distinct, institutionally accountable publisher domains are passed
@@ -3757,6 +3775,9 @@ Deno.serve(async (req: Request) => {
                   : {}),
                 independent_source_count: sourceAssessment.independentSourceCount,
                 sources,
+                // Phase 3C (observability): queries sent, same evidence
+                // field as the insufficient response (redacted/capped).
+                search_queries: buildResearchObservability(searchQueries, []).search_queries,
                 usage: { pt: followUp.pt + result.pt, ct: followUp.ct, total: followUp.total + result.total, cost: estimateCost(followUp.model, followUp.pt + result.pt, followUp.ct) },
                 // Fast Response System (v22): per-request performance measurement.
                 timing: { ttft_ms: Date.now() - reqStart, total_ms: Date.now() - reqStart, fallback: fallbackAttempted },
@@ -3783,6 +3804,7 @@ Deno.serve(async (req: Request) => {
                   const meta = qualifiedMetaByUrl.get(r.url);
                   return { title: r.title, url: r.url, tier: meta?.tier, kind: meta?.kind, published_date: r.published_date };
                 }),
+                search_queries: buildResearchObservability(searchQueries, []).search_queries,
                 usage: { pt: result.pt, ct: result.ct, total: result.total, cost: estimateCost(result.model, result.pt, result.ct) },
               });
             }

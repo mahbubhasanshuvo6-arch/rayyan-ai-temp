@@ -544,6 +544,53 @@ export function countRejectionReasons(
   return counts;
 }
 
+// ---------- Phase 3C (F2 fix): research observability ----------
+// Live L1/L2/L4 failures could not be fully diagnosed because the
+// insufficient-evidence response carried only rejection COUNTS — not the
+// actual search queries sent, nor each source's specific rejection reason
+// (2026-12-12 investigation). This helper builds the evidence fields the
+// caller attaches to the response. Queries derive from the user's own
+// message / the model's tool call; they are still defensively redacted
+// (JWT / Bearer / API-key shapes) and length-capped, so no secret, JWT,
+// cookie or token can ride along even if a user pastes one into a question.
+
+export interface ResearchObservability {
+  search_queries: string[];
+  rejected_sources: Array<{ url: string; reason: ResearchRejectionReason }>;
+}
+
+function redactSecretShapes(text: string): string {
+  return (text ?? "")
+    .replace(/eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g, "[redacted]")
+    .replace(/Bearer\s+\S+/gi, "Bearer [redacted]")
+    .replace(/\b(?:gsk|sk|tvly)-[A-Za-z0-9_-]{8,}\b/g, "[redacted]")
+    .replace(/\bsb_(?:secret|publishable)_[A-Za-z0-9_-]+\b/g, "[redacted]");
+}
+
+/**
+ * Evidence fields for a research response: the exact queries sent (in
+ * order, capped) and every rejected source with its specific reason.
+ * Unknown reason strings are dropped (defensive, like countRejectionReasons).
+ */
+export function buildResearchObservability(
+  searchQueries: string[],
+  rejectedReasons: Array<{ url: string; reason: string }>,
+): ResearchObservability {
+  return {
+    search_queries: (searchQueries ?? [])
+      .map((q) => redactSecretShapes(String(q ?? "")).trim().slice(0, 300))
+      .filter((q) => q.length > 0)
+      .slice(0, 5),
+    rejected_sources: (rejectedReasons ?? [])
+      .filter((r) => r && (r.reason as ResearchRejectionReason) in REJECTION_LABELS)
+      .map((r) => ({
+        url: redactSecretShapes(String(r.url ?? "")).slice(0, 500),
+        reason: r.reason as ResearchRejectionReason,
+      }))
+      .slice(0, 50),
+  };
+}
+
 // ---------- Phase 2 factuality guard (plain-answer paths, 2026-12-11) ----------
 // The plain-answer paths (streaming + non-streaming) have NO search results,
 // so an institution cited as a source or a scientific name stated has no
