@@ -75,8 +75,8 @@ jobs:
       - name: Edge Functions typecheck (gemini-chat)
         run: deno check supabase/functions/gemini-chat/index.ts
 
-      - name: Chat policy, retry, national-symbols, factuality-guard, source-qualification, phase3b and phase3c-f2fix regression tests
-        run: node --experimental-strip-types --test supabase/functions/gemini-chat/chat-policy.test.ts supabase/functions/gemini-chat/national-symbols-regression.test.ts supabase/functions/gemini-chat/factuality-guard.test.ts supabase/functions/gemini-chat/source-qualification.test.ts supabase/functions/gemini-chat/phase3b.test.ts supabase/functions/gemini-chat/phase3c-f2fix.test.ts
+      - name: Chat policy, retry, national-symbols, factuality-guard, source-qualification, phase3b, phase3c-f2fix and phase3d regression tests
+        run: node --experimental-strip-types --test supabase/functions/gemini-chat/chat-policy.test.ts supabase/functions/gemini-chat/national-symbols-regression.test.ts supabase/functions/gemini-chat/factuality-guard.test.ts supabase/functions/gemini-chat/source-qualification.test.ts supabase/functions/gemini-chat/phase3b.test.ts supabase/functions/gemini-chat/phase3c-f2fix.test.ts supabase/functions/gemini-chat/phase3d.test.ts
       - name: Research evidence and URL safety regression tests
         run: node --experimental-strip-types --test supabase/functions/gemini-chat/research-evidence.test.ts supabase/functions/gemini-chat/url-safety.test.ts
 
