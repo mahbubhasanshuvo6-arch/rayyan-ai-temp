@@ -3770,6 +3770,20 @@ Deno.serve(async (req: Request) => {
                       throw firstError;
                     }
                   }
+                  // Phase 4H: an empty/garbage completion is usually transient
+                  // (reasoning budget consumed, provider hiccup). One bounded
+                  // same-model retry before failing closed; never a downgrade.
+                  if (isGarbageResponse(candidate)) {
+                    console.warn("[gemini-chat] research_followup_garbage_retry", JSON.stringify({
+                      provider: fp.name,
+                      model: fp.model,
+                      finish_reason: candidate.finishReason ?? "unknown",
+                      text_length: (candidate.text ?? "").length,
+                      completion_tokens: candidate.ct ?? 0,
+                    }));
+                    await sleep(3000);
+                    candidate = await fp.call();
+                  }
                   // Check for garbage, tool-call syntax, or Bengali corruption.
                   if (!isGarbageResponse(candidate)) {
                     const cleaned = stripToolBlock(candidate.text);
