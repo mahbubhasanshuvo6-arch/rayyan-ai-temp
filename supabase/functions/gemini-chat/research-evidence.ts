@@ -1265,7 +1265,8 @@ const RIVER_NAME_ALIASES: Record<string, string[]> = {
   // আয়েয়ারওয়াদি was flagged although the ScienceDirect source is about
   // the Ayeyarwady River).
   "আয়েয়ারওয়াদি": ["ayeyarwady", "irrawaddy"],
-  "আন্ধারমানিক": ["andharmanik", "andhar manik"],
+  "আন্ধারমানিক": ["andharmanik", "andhar manik", "andarmanik", "andharmanick"],
+  "আন্ধার মানিক": ["andharmanik", "andhar manik"],
   "andharmanik": ["আন্ধারমানিক"],
   "ayeyarwady": ["আয়েয়ারওয়াদি"],
   "irrawaddy": ["আয়েয়ারওয়াদি"],
@@ -1579,4 +1580,22 @@ export function planFollowupGroqModels(input: {
   if (input.hardOrResearch) return [input.hardModel];
   const other = input.initialModel === input.fastModel ? input.hardModel : input.fastModel;
   return other === input.initialModel ? [input.initialModel] : [input.initialModel, other];
+}
+
+/** Phase 4G: remove unsupported citation markers ("[n]" and
+ *  "[n](https://...)") from a reply so they cannot read as proof.
+ *  Supported citations are untouched; "[1]" never matches "[12]"
+ *  because the closing bracket is part of the pattern. The Bengali
+ *  disclosure naming the removed numbers is appended by the caller. */
+export function stripUnsupportedCitations(
+  text: string,
+  unsupported: number[],
+): string {
+  let out = text ?? "";
+  for (const n of unsupported ?? []) {
+    out = out
+      .replace(new RegExp(`\\[${n}\\]\\(https?://[^)\\s]+\\)`, "g"), "")
+      .replace(new RegExp(`\\[${n}\\]`, "g"), "");
+  }
+  return out;
 }

@@ -84,7 +84,19 @@ const text = reply?? "";
 // they are disclosures, not model claims.
 const cutAt = text.search(/\n\s*(তথ্যসূত্র|যাচাইয়ের সীমা|সতর্কতা)[:ঃ]/);
 const body = cutAt >= 0? text.slice(0, cutAt): text;
-const units = body
+// Phase 4G: drop heading lines before splitting - a bold-only short
+// line ("**বাংলাদেশের জাতীয় মাছ**") is a section title, not a claim;
+// live v41 wasted 3 of 8 judge slots on headings.
+const withoutHeadings = body
+.split("\n")
+.filter((line) => {
+const t = line.trim();
+if (/^\*\*[^*]{1,80}\*\*[:ঃ]?$/.test(t)) return false;
+if (/^#{1,6}\s/.test(t)) return false;
+return true;
+})
+.join("\n");
+const units = withoutHeadings
 .split(/(?:[।!?]+\s*|\.\s+|\n+|\|\s*)/)
 .map((u) => u.replace(/\*\*/g, "").replace(/\u3010\d+\u3011/g, "").trim())
 .filter((u) => u.length >= 12 && /[\u0980-\u09FFA-Za-z]/.test(u))
@@ -358,6 +370,7 @@ judgeable = judgeableOf(items);
 est = estimate(judgeable.map(({ item }) => item));
 shrinkSteps.push(label);
 };
+if (est.total > budget) shrink("excerpt_chars_600", claimCap, perClaim, 600);
 if (est.total > budget) shrink("excerpt_chars_350", claimCap, perClaim, 350);
 if (est.total > budget) shrink("excerpts_per_claim_1", claimCap, 1, excerptChars);
 if (est.total > budget && claimCap > 8) {
@@ -456,7 +469,7 @@ input.qualifiedSourceCount >= 2;
 // quote substring check and UNVERIFIED defaults are untouched.
 
 export const DEFAULT_TPM_BUDGET = 8000;
-export const DEFAULT_EXCERPT_MAX_CHARS = 600;
+export const DEFAULT_EXCERPT_MAX_CHARS = 900;
 
 /** Rough token estimate: Bangla script ~2 chars/token, ASCII ~4. */
 export function estimateTokens(text: string): number {

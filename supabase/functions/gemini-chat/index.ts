@@ -48,7 +48,8 @@
 
 import { createClient, type SupabaseClient } from "npm:@supabase/supabase-js@2.57.4";
 import { assessResearchSources, fallbackOutputTokens, isBlockedAdultHost, parseRateLimitRetrySeconds, researchTrustTier, shouldSearchWeb, sourceKind } from "./chat-policy.ts";
-import { buildInsufficientWarning, buildModelObservability, buildResearchObservability, buildSearchQueries, checkMonthClaims, checkPlainAnswerFactuality, checkRiverClaims, decideHardModelRetry, claimStatusForReply, countRejectionReasons, downgradeVerifiedText, findUnsupportedCitations, mapClaimEvidence, mergeSearchResults, planFollowupGroqModels, planInitialModels, MODEL_VISIBLE_SOURCES, modelVisibleSources, shouldRetrySearch, sourceDisplayLabel, translateSearchTerms, truncateText, validateCitations, type ModelFailure } from "./research-evidence.ts";
+import { buildInsufficientWarning, buildModelObservability, buildResearchObservability, buildSearchQueries, checkMonthClaims, checkPlainAnswerFactuality, checkRiverClaims, decideHardModelRetry, claimStatusForReply, countRejectionReasons, downgradeVerifiedText, findUnsupportedCitations,
+  stripUnsupportedCitations, mapClaimEvidence, mergeSearchResults, planFollowupGroqModels, planInitialModels, MODEL_VISIBLE_SOURCES, modelVisibleSources, shouldRetrySearch, sourceDisplayLabel, translateSearchTerms, truncateText, validateCitations, type ModelFailure } from "./research-evidence.ts";
 import { shouldVerifySemantically, verifyClaims } from "./semantic-verifier.ts";
 // Direct outbound page fetching is intentionally disabled until DNS pinning or a
 // trusted outbound proxy is implemented. Tavily search-result snippets remain enabled.
@@ -3885,6 +3886,10 @@ Deno.serve(async (req: Request) => {
                 citedText += `\nসতর্কতা: উত্তরে ${citationCheck.invalidNumbers.length + citationCheck.unknownUrls.length}টি citation সমস্যা পাওয়া গেছে (ভুল নম্বর বা অযোগ্য URL) — সেগুলো প্রমাণ হিসেবে গণ্য করবেন না।`;
               }
               if (unsupportedCitations.length > 0) {
+                // Phase 4G citation integrity: remove the unsupported
+                // markers themselves so they cannot read as proof;
+                // the disclosure below still names them.
+                citedText = stripUnsupportedCitations(citedText, unsupportedCitations);
                 citedText += `\nসতর্কতা: [${unsupportedCitations.join(", ")}] নম্বরের citation-এর দাবি সংশ্লিষ্ট উৎসের excerpt-এ সমর্থন পায়নি — সেগুলো প্রমাণ হিসেবে গণ্য করবেন না।`;
               }
               // Phase 3A (L3 + L4): the research reply gets the same guards
