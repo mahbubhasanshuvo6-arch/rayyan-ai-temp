@@ -94,7 +94,7 @@ export interface CitationValidation {
  * A valid path, query string or fragment is never touched.
  */
 export function normaliseCitationUrl(url: string): string {
-  const TRAILING_PUNCT = "।॥,.;:!?\"'\"\"''`»«}";
+  const TRAILING_PUNCT = "।॥,.;:!?\"'\"\"''`»«}】〕〉》";
   let u = (url ?? "").trim();
   while (u.length > 0) {
     const last = u[u.length - 1];
@@ -1068,7 +1068,7 @@ const NON_RIVER_WORDS = new Set([
   // comma step-over extracted as river names ("পরিচিত নদীগুলোর",
   // "সহ বহু নদীতে", "যদিও ... নদী", "পাওয়া যায়", "বৃহৎ নদী"), plus the
   // ়-variant of বড় and region nouns (অঞ্চলের, v39).
-  "পরিচিত", "নিম্নলিখিত", "উল্লিখিত", "নিচের", "বহু", "যদিও", "যায়", "বৃহৎ", "বড়", "অঞ্চল", "অঞ্চলের",
+  "পরিচিত", "নিম্নলিখিত", "উল্লিখিত", "উল্লেখিত", "নিচের", "থাকা", "একটি", "দুটি", "তিনটি", "চারটি", "পাঁচটি", "ছয়টি", "বহু", "যদিও", "যায়", "বৃহৎ", "বড়", "অঞ্চল", "অঞ্চলের",
   "এলাকা", "এলাকার", "সহ", "মাধ্যমে", "হিসেবে", "অনুযায়ী",
   "the", "a", "an", "this", "that", "these", "those", "some", "every", "main",
 ]);
@@ -1592,6 +1592,7 @@ export function planFollowupGroqModels(input: {
 export function stripUnsupportedCitations(
   text: string,
   unsupported: number[],
+  unsupportedUrls: string[] = [],
 ): string {
   let out = text ?? "";
   for (const n of unsupported ?? []) {
@@ -1599,6 +1600,10 @@ export function stripUnsupportedCitations(
       .replace(new RegExp(`\\[${n}\\]\\(https?://[^)\\s]+\\)`, "g"), "")
       .replace(new RegExp(`\\[${n}\\]`, "g"), "")
       .replace(new RegExp(`\\u3010${n}\\u3011`, "g"), "");
+  }
+    for (const u of unsupportedUrls ?? []) {
+    const esc = u.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    out = out.replace(new RegExp(`\\u3010(?:\\d+\\u2020)?${esc}\\u3011`, "g"), "");
   }
   return out;
 }

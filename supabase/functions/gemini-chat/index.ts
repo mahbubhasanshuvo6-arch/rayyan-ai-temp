@@ -3791,6 +3791,7 @@ Deno.serve(async (req: Request) => {
                     candidate = await fp.call();
                     candidate = { ...candidate, pt: (candidate.pt ?? 0) + garbageUsage.pt, ct: (candidate.ct ?? 0) + garbageUsage.ct, total: (candidate.total ?? 0) + garbageUsage.pt + garbageUsage.ct };
                   }
+                  if (isGarbageResponse(candidate)) { garbageUsage.pt = candidate.pt ?? garbageUsage.pt; garbageUsage.ct = candidate.ct ?? garbageUsage.ct; }
                   // Check for garbage, tool-call syntax, or Bengali corruption.
                   if (!isGarbageResponse(candidate)) {
                     const cleaned = stripToolBlock(candidate.text);
@@ -3830,7 +3831,8 @@ Deno.serve(async (req: Request) => {
               }
 
               if (!followUp) {
-                throw new Error(
+                console.warn("[gemini-chat] research_followup_failclosed_usage", JSON.stringify({ garbage_prompt_tokens: garbageUsage.pt, garbage_completion_tokens: garbageUsage.ct }));
+                  throw new Error(
                   `All follow-up providers failed: ${followErrors.join("; ")}`,
                 );
               }
@@ -3906,12 +3908,12 @@ Deno.serve(async (req: Request) => {
               if (citationCheck.invalidNumbers.length > 0 || citationCheck.unknownUrls.length > 0) {
                 citedText += `\nসতর্কতা: উত্তরে ${citationCheck.invalidNumbers.length + citationCheck.unknownUrls.length}টি citation সমস্যা পাওয়া গেছে (ভুল নম্বর বা অযোগ্য URL) — সেগুলো প্রমাণ হিসেবে গণ্য করবেন না।`;
               }
-              if (unsupportedCitations.length > 0) {
+              if (unsupportedCitations.length > 0 || citationCheck.unknownUrls.length > 0) {
                 // Phase 4G citation integrity: remove the unsupported
                 // markers themselves so they cannot read as proof;
                 // the disclosure below still names them.
-                citedText = stripUnsupportedCitations(citedText, unsupportedCitations);
-                citedText += `\nসতর্কতা: [${unsupportedCitations.join(", ")}] নম্বরের citation-এর দাবি সংশ্লিষ্ট উৎসের excerpt-এ সমর্থন পায়নি — সেগুলো প্রমাণ হিসেবে গণ্য করবেন না।`;
+                citedText = stripUnsupportedCitations(citedText, unsupportedCitations, citationCheck.unknownUrls);
+                if (unsupportedCitations.length > 0) citedText += `\nসতর্কতা: [${unsupportedCitations.join(", ")}] নম্বরের citation-এর দাবি সংশ্লিষ্ট উৎসের excerpt-এ সমর্থন পায়নি — সেগুলো প্রমাণ হিসেবে গণ্য করবেন না।`;
               }
               // Phase 3A (L3 + L4): the research reply gets the same guards
               // as the plain paths. The model may cite an institution or a
@@ -4037,7 +4039,7 @@ Deno.serve(async (req: Request) => {
                 const label = meta ? sourceDisplayLabel(meta.tier, meta.kind, r.published_date) : "তারিখ অজানা";
                 return `${i + 1}. ${r.title} (${label})\n${r.url}`;
               }).join("\n\n")}`;
-              void logUsage(supabase, result.provider, result.model, "chat", result.pt, result.ct, result.total, "error", err.message, userId, ownerLabel);
+              void logUsage(supabase, result.provider, result.model, "chat", result.pt + garbageUsage.pt, result.ct + garbageUsage.ct, result.total + garbageUsage.pt + garbageUsage.ct, "error", err.message, userId, ownerLabel);
               return json({
                 reply: fallbackText,
                 provider: result.provider,
