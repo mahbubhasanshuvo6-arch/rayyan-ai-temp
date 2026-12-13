@@ -6,7 +6,7 @@ const indexSrc = readFileSync(new URL("./index.ts", import.meta.url), "utf8");
 
 test("4H: garbage/empty follow-up gets exactly one same-model retry", () => {
   assert.match(indexSrc, /research_followup_garbage_retry/);
-  assert.match(indexSrc, /await sleep\(3000\);\s*\n\s*candidate = await fp\.call\(\);/);
+  assert.match(indexSrc, /candidate = await fp\.call\(\);/);
 });
 
 test("4H: retry diagnostic logs finish_reason and lengths, never content", () => {

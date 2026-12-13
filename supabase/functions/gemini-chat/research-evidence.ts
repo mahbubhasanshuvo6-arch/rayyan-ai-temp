@@ -1068,7 +1068,7 @@ const NON_RIVER_WORDS = new Set([
   // comma step-over extracted as river names ("পরিচিত নদীগুলোর",
   // "সহ বহু নদীতে", "যদিও ... নদী", "পাওয়া যায়", "বৃহৎ নদী"), plus the
   // ়-variant of বড় and region nouns (অঞ্চলের, v39).
-  "পরিচিত", "বহু", "যদিও", "যায়", "বৃহৎ", "বড়", "অঞ্চল", "অঞ্চলের",
+  "পরিচিত", "নিম্নলিখিত", "উল্লিখিত", "নিচের", "বহু", "যদিও", "যায়", "বৃহৎ", "বড়", "অঞ্চল", "অঞ্চলের",
   "এলাকা", "এলাকার", "সহ", "মাধ্যমে", "হিসেবে", "অনুযায়ী",
   "the", "a", "an", "this", "that", "these", "those", "some", "every", "main",
 ]);
@@ -1266,6 +1266,8 @@ const RIVER_NAME_ALIASES: Record<string, string[]> = {
   // the Ayeyarwady River).
   "আয়েয়ারওয়াদি": ["ayeyarwady", "irrawaddy"],
   "আন্ধারমানিক": ["andharmanik", "andhar manik", "andarmanik", "andharmanick"],
+  "টেটুলিয়া": ["tetulia"],
+  "tetulia": ["টেটুলিয়া"],
   "আন্ধার মানিক": ["andharmanik", "andhar manik"],
   "andharmanik": ["আন্ধারমানিক"],
   "ayeyarwady": ["আয়েয়ারওয়াদি"],
@@ -1595,7 +1597,8 @@ export function stripUnsupportedCitations(
   for (const n of unsupported ?? []) {
     out = out
       .replace(new RegExp(`\\[${n}\\]\\(https?://[^)\\s]+\\)`, "g"), "")
-      .replace(new RegExp(`\\[${n}\\]`, "g"), "");
+      .replace(new RegExp(`\\[${n}\\]`, "g"), "")
+      .replace(new RegExp(`\\u3010${n}\\u3011`, "g"), "");
   }
   return out;
 }

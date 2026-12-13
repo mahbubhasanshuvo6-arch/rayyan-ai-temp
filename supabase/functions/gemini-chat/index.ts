@@ -2752,6 +2752,8 @@ Deno.serve(async (req: Request) => {
       let initialFailure: ModelFailure | null = null;
       let followupModel: string | null = null;
       let followupFailure: ModelFailure | null = null;
+                const garbageUsage = { pt: 0, ct: 0 };
+                const followupStartedAt = Date.now();
       let modelDowngraded = false;
       const modelObs = () => buildModelObservability({
         route: chatRoute,
@@ -3781,8 +3783,13 @@ Deno.serve(async (req: Request) => {
                       text_length: (candidate.text ?? "").length,
                       completion_tokens: candidate.ct ?? 0,
                     }));
-                    await sleep(3000);
+                    garbageUsage.pt += candidate.pt ?? 0;
+                    garbageUsage.ct += candidate.ct ?? 0;
+                    const elapsedMs = Date.now() - followupStartedAt;
+                    const waitMs = Math.max(0, Math.min(3000, 45000 - elapsedMs));
+                    if (waitMs > 0) await sleep(waitMs);
                     candidate = await fp.call();
+                    candidate = { ...candidate, pt: (candidate.pt ?? 0) + garbageUsage.pt, ct: (candidate.ct ?? 0) + garbageUsage.ct, total: (candidate.total ?? 0) + garbageUsage.pt + garbageUsage.ct };
                   }
                   // Check for garbage, tool-call syntax, or Bengali corruption.
                   if (!isGarbageResponse(candidate)) {

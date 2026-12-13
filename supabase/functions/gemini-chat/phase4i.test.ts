@@ -41,7 +41,7 @@ test("4I-4 retry failure fails closed UNVERIFIED, no third attempt", async () =>
   assert.equal(r.ok, false); assert.equal(r.status, "UNVERIFIED"); assert.equal(r.attempts, 2);
 });
 test("4I-5 no downgrade: retry uses same fp.call closure", () => {
-  const block = src.slice(src.indexOf("research_followup_garbage_retry"), src.indexOf("research_followup_garbage_retry") + 700);
+  const block = src.slice(src.indexOf("research_followup_garbage_retry"), src.indexOf("research_followup_garbage_retry") + 1200);
   assert.match(block, /candidate = await fp\.call\(\)/);
   assert.doesNotMatch(block, /gpt-oss-20b|20b/);
 });
@@ -53,5 +53,5 @@ test("4I-6 diagnostic log has no content/secrets", async () => {
 test("4I-7 LOW residuals documented in source behavior", () => {
   // token accounting: garbage attempt usage not added (known LOW)
   // deadline: fixed 3s sleep, no deadline check (known LOW)
-  assert.match(src, /await sleep\(3000\)/);
+  assert.match(src, /Math\.min\(3000, 45000 - elapsedMs\)/);
 });
