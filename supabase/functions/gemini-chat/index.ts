@@ -3539,8 +3539,10 @@ Deno.serve(async (req: Request) => {
             // keywords alone (live L1/L2 returned no qualifiable source
             // from Bangla queries). buildSearchQueries falls back to the
             // keyword variants for non-Bangla messages.
-            for (const fallbackQuery of buildSearchQueries(message)) {
-              if (!shouldRetrySearch(sourceAssessment.sufficient, searchAttempts)) break;
+            const entityQueries = buildSearchQueries(message);
+            for (let qi = 0; qi < entityQueries.length; qi++) {
+              const fallbackQuery = entityQueries[qi];
+              if (!shouldRetrySearch(sourceAssessment.sufficient, searchAttempts, undefined, entityQueries.length - qi)) break;
               searchAttempts += 1;
               const depth = searchAttempts >= 3 ? "advanced" : "basic";
               searchQueries.push(fallbackQuery);

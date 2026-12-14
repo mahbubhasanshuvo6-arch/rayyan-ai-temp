@@ -544,7 +544,10 @@ export const MAX_RESEARCH_SEARCHES = 3;
  *   existing quota. If the fallbacks also find nothing, the request still
  *   fails closed with the insufficient-evidence warning.
  */
-export function shouldRetrySearch(sufficient: boolean, attempts: number, maxAttempts = MAX_RESEARCH_SEARCHES): boolean {
+export function shouldRetrySearch(sufficient: boolean, attempts: number, maxAttempts = MAX_RESEARCH_SEARCHES, pendingEntityQueries = 0): boolean {
+  // Phase 4Q: entity-query coverage before early stopping; total cap
+  // = initial search + up to 4 entity queries.
+  if (pendingEntityQueries > 0) return attempts < 1 + 4;
   if (sufficient) return false;
   if (attempts >= maxAttempts) return false;
   return true;
@@ -1103,7 +1106,7 @@ const NON_RIVER_WORDS = new Set([
   // "সহ বহু নদীতে", "যদিও ... নদী", "পাওয়া যায়", "বৃহৎ নদী"), plus the
   // ়-variant of বড় and region nouns (অঞ্চলের, v39).
   "উপরের", "শাহাবাজপুর", "শাহবাজপুর", "কোনও", "কি", "শব্দটি", "শব্দের", "নাম", "নামের", "নামটি", "উল্লেখ", "উল্লেখের", "দাবি", "দাবিটি", "গণ্য", "হবে",
-  "পরিচিত", "নিম্নলিখিত", "উল্লিখিত", "উল্লেখিত", "নিচের", "থাকা", "অবস্থায়", "অবস্থা", "যখন", "যখনই", "অন্য", "অন্যান্য", "একটি", "দুটি", "তিনটি", "চারটি", "পাঁচটি", "ছয়টি", "বহু", "যদিও", "যায়", "বৃহৎ", "বড়", "অঞ্চল", "অঞ্চলের",
+  "চ্যানেল", "বা", "এবং", "পরিচিত", "নিম্নলিখিত", "উল্লিখিত", "উল্লেখিত", "নিচের", "থাকা", "অবস্থায়", "অবস্থা", "যখন", "যখনই", "অন্য", "অন্যান্য", "একটি", "দুটি", "তিনটি", "চারটি", "পাঁচটি", "ছয়টি", "বহু", "যদিও", "যায়", "বৃহৎ", "বড়", "অঞ্চল", "অঞ্চলের",
   "এলাকা", "এলাকার", "সহ", "মাধ্যমে", "হিসেবে", "অনুযায়ী",
   "the", "a", "an", "this", "that", "these", "those", "some", "every", "main",
 ]);
