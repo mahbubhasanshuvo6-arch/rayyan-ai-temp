@@ -389,6 +389,11 @@ export function translateSearchTerms(message: string): string {
       for (const w of en.split(" ")) if (!out.includes(w)) out.push(w);
     }
   }
+  // Preserve Bangladesh context even when the country token is filtered as a stopword.
+  if (/বাংলাদেশ|\\bbangladesh\\b/i.test(message ?? "") && !out.includes("bangladesh")) {
+    out.push("bangladesh");
+  }
+
   for (const [entity, sci] of Object.entries(ENTITY_SCIENTIFIC_NAMES)) {
     if (out.includes(entity)) {
       for (const w of sci.split(" ")) if (!out.includes(w)) out.push(w);
