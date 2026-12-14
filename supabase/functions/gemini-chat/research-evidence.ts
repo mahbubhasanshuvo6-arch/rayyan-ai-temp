@@ -390,7 +390,7 @@ export function translateSearchTerms(message: string): string {
     }
   }
   // Preserve Bangladesh context even when the country token is filtered as a stopword.
-  if (/বাংলাদেশ|\\bbangladesh\\b/i.test(message ?? "") && !out.includes("bangladesh")) {
+  if (/বাংলাদেশ|\bbangladesh\b/i.test(message ?? "") && !out.includes("bangladesh")) {
     out.push("bangladesh");
   }
 
