@@ -311,6 +311,14 @@ const BN_EN_TERMS: Record<string, string> = {
   "মাইগ্রেশন": "migration",
   "নদী": "river",
   "নদীপথ": "river",
+  // Phase 4O: Bangladesh river and waterway proper-name search forms.
+  "তেতুলিয়া": "Tetulia",
+  "টেটুলিয়া": "Tetulia",
+  "তেঁতুলিয়া": "Tetulia",
+  "আন্ধার": "Andhar",
+  "মানিক": "Manik",
+  "শাহাবাজপুর": "Shahbazpur",
+  "শাহবাজপুর": "Shahbazpur",
   "আচরণ": "behaviour",
   "বাস্তুতন্ত্র": "ecosystem",
   "বাংলাদেশ": "Bangladesh",
@@ -408,9 +416,21 @@ function sourceHintsFor(englishQuery: string, message: string): string | null {
  */
 export function buildSearchQueries(message: string): string[] {
   const english = translateSearchTerms(message);
+  const combined = (message ?? "") + " " + english;
+  const riverTopic = /(?:নদী|নদীপথ|\\brivers?\\b|tetulia|andhar|manik|shahbazpur)/i.test(combined);
+  if (riverTopic) {
+    // Phase 4O: target accountable Bangladesh river registries on fallbacks.
+    const base = english || buildFallbackQueries(message)[0] || (message ?? "").trim().slice(0, 220);
+    if (base) {
+      return [
+        base + " Bangladesh Water Development Board BWDB official river inventory",
+        base + " River Research Institute Bangladesh Ministry of Water Resources",
+      ];
+    }
+  }
   if (english) {
     const hints = sourceHintsFor(english, message);
-    return hints ? [english, `${english} ${hints}`] : [english];
+    return hints ? [english, english + " " + hints] : [english];
   }
   return buildFallbackQueries(message);
 }
@@ -1068,7 +1088,7 @@ const NON_RIVER_WORDS = new Set([
   // comma step-over extracted as river names ("পরিচিত নদীগুলোর",
   // "সহ বহু নদীতে", "যদিও ... নদী", "পাওয়া যায়", "বৃহৎ নদী"), plus the
   // ়-variant of বড় and region nouns (অঞ্চলের, v39).
-  "উপরের", "শাহাবাজপুর",
+  "উপরের", "শাহাবাজপুর", "কোনও", "কি", "শব্দটি", "শব্দের", "নাম", "নামের", "নামটি", "উল্লেখ", "উল্লেখের", "দাবি", "দাবিটি", "গণ্য", "হবে",
   "পরিচিত", "নিম্নলিখিত", "উল্লিখিত", "উল্লেখিত", "নিচের", "থাকা", "অবস্থায়", "অবস্থা", "যখন", "যখনই", "অন্য", "অন্যান্য", "একটি", "দুটি", "তিনটি", "চারটি", "পাঁচটি", "ছয়টি", "বহু", "যদিও", "যায়", "বৃহৎ", "বড়", "অঞ্চল", "অঞ্চলের",
   "এলাকা", "এলাকার", "সহ", "মাধ্যমে", "হিসেবে", "অনুযায়ী",
   "the", "a", "an", "this", "that", "these", "those", "some", "every", "main",
@@ -1285,7 +1305,9 @@ const RIVER_NAME_ALIASES: Record<string, string[]> = {
   "তেতুলিয়া": ["tetulia", "টেটুলিয়া"],
   "tetulia": ["টেটুলিয়া", "তেতুলিয়া"],
   "আন্ধার মানিক": ["andharmanik", "andhar manik"],
-  "andharmanik": ["আন্ধারমানিক"],
+  "andharmanik": ["আন্ধারমানিক", "আন্ধার মানিক", "andhar manik"],
+  "মানিক": ["manik"],
+  "manik": ["মানিক"],
   "ayeyarwady": ["আয়েয়ারওয়াদি"],
   "irrawaddy": ["আয়েয়ারওয়াদি"],
   "ফেনী": ["feni"],
@@ -1302,6 +1324,27 @@ const RIVER_NAME_ALIASES: Record<string, string[]> = {
   "mahanadi": ["মহানদী"],
 };
 
+/** Match a complete river name, not an arbitrary substring in a longer compound. */
+function hasWholeNameEvidence(haystack: string, spelling: string, candidate: string): boolean {
+  const escaped = (spelling ?? "").trim().split(/\\s+/)
+    .map((part) => [...part].map((ch) => ".+*?^$()|[]{}\\\\-".includes(ch) ? "\\" + ch : ch).join(""))
+    .join("\\s+");
+  if (!escaped) return false;
+  const re = new RegExp(
+    "(?<![\\\\p{L}\\\\p{M}\\\\p{N}])" + escaped + "(?![\\\\p{L}\\\\p{M}\\\\p{N}])",
+    "giu",
+  );
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(haystack)) !== null) {
+    if (/^(?:মানিক|manik)$/iu.test((candidate ?? "").trim())) {
+      const before = haystack.slice(0, match.index);
+      if (/(?:আন্ধার|andhar)[\\s-]*$/iu.test(before)) continue;
+    }
+    return true;
+  }
+  return false;
+}
+
 export function checkRiverClaims(reply: string, sources: EvidenceSource[]): RiverCheckResult {
   const haystack = (sources ?? [])
     .map((s) => `${s.url ?? ""} ${s.title ?? ""} ${s.content ?? ""}`)
@@ -1310,7 +1353,7 @@ export function checkRiverClaims(reply: string, sources: EvidenceSource[]): Rive
   const flags: RiverClaimFlag[] = [];
   for (const river of extractRiverMentions(reply ?? "")) {
     const spellings = [river.toLowerCase(), ...(RIVER_NAME_ALIASES[river.toLowerCase()] ?? [])];
-    if (spellings.some((sp) => haystack.includes(sp.toLowerCase()))) continue;
+    if (spellings.some((sp) => hasWholeNameEvidence(haystack, sp, river))) continue;
     flags.push({
       river,
       detail: `‘${river}’ নদীর উল্লেখ কোনো প্রদত্ত উৎসে পাওয়া যায়নি — এই দাবিটি যাচাই করা হয়নি।`,

@@ -1,0 +1,38 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { assessResearchSources, buildSearchQueries, checkRiverClaims, extractRiverMentions, translateSearchTerms } from "./research-evidence.ts";
+const question = "বাংলাদেশের নদী তেতুলিয়া, টেটুলিয়া ও আন্ধার মানিক সম্পর্কে তথ্য দাও। শাহাবাজপুর ও মানিক কি নদীর নাম? “যখন” শব্দটি কি নদীর নাম হিসেবে গণ্য হবে? প্রতিটি দাবির উৎসসহ যাচাই করো।";
+test("Phase 4O: Bangla river names survive English query translation", () => {
+  const terms = translateSearchTerms(question).split(/\\s+/);
+  for (const term of ["bangladesh", "river", "tetulia", "andhar", "manik", "shahbazpur"]) assert.ok(terms.includes(term), "missing "+term);
+  assert.ok(!terms.includes("jokhon"));
+});
+test("Phase 4O: fallback searches target BWDB and River Research Institute", () => {
+  const queries=buildSearchQueries(question);
+  assert.equal(queries.length,2);
+  assert.match(queries[0],/bangladesh water development board|bwdb/i);
+  assert.match(queries[1],/river research institute/i);
+  for(const n of ["tetulia","andhar","manik","shahbazpur"]) assert.ok(queries.every(q=>q.toLowerCase().includes(n)),"query omitted "+n);
+});
+test("Phase 4O: separate BWDB and MoWR records qualify as independent relevant sources", () => {
+  const sources=[
+    {url:"https://en.bwdb.gov.bd/rivers-information",title:"Rivers Information",content:"The Bangladesh Water Development Board river inventory lists Andhar Manik as a perennial river in the South-West zone. This entry is part of the official river information register."},
+    {url:"https://waterresources.mowr.gov.bd/knowledgebase/download/3582/",title:"River Research Institute Technical Journal",content:"The River Research Institute describes the Tetulia River as originating from the Lower Meghna north of Bhola district and continuing towards the Bay of Bengal through the coastal region."},
+  ];
+  const a=assessResearchSources(sources,question,translateSearchTerms(question));
+  assert.equal(a.qualifiedSources.length,2); assert.equal(a.independentSourceCount,2); assert.equal(a.sufficient,true);
+});
+test("Phase 4O: Andhar Manik is a compound and does not verify standalone Manik", () => {
+  const source=[{url:"https://en.bwdb.gov.bd/rivers-information",title:"Rivers Information",content:"Andhar Manik is listed as a perennial river in the Bangladesh Water Development Board inventory."}];
+  assert.deepEqual(extractRiverMentions("আন্ধার মানিক নদী"),["আন্ধার মানিক"]);
+  assert.deepEqual(checkRiverClaims("আন্ধার মানিক নদী",source).flags,[]);
+  assert.deepEqual(checkRiverClaims("মানিক নদী",source).flags.map(x=>x.river),["মানিক"]);
+  assert.deepEqual(checkRiverClaims("Manik River",source).flags.map(x=>x.river),["Manik"]);
+});
+test("Phase 4O: Tetulia spellings match complete supported source name", () => {
+  const source=[{url:"https://waterresources.mowr.gov.bd/knowledgebase/download/3582/",title:"Tetulia River",content:"The Tetulia River is a Lower Meghna distributary described by the River Research Institute."}];
+  assert.deepEqual(checkRiverClaims("তেতুলিয়া নদী ও টেটুলিয়া নদী",source).flags,[]);
+});
+test("Phase 4O: question and meta words are not extracted as river names", () => {
+  assert.deepEqual(extractRiverMentions("এই উৎসে নদীর উল্লেখ নেই। “যখন” শব্দটি কি নদীর নাম হিসেবে গণ্য হবে?"),[]);
+});
