@@ -3585,6 +3585,7 @@ Deno.serve(async (req: Request) => {
                 source_verification_status: sourceAssessment.status,
                 independent_source_count: sourceAssessment.independentSourceCount,
                 sources: leadSources,
+                qualified_sources: sourceAssessment.qualifiedSources.map((r) => ({ url: r.url, title: r.title, tier: researchTrustTier((() => { try { return new URL(r.url).hostname; } catch { return ""; } })()) })),
                 search_queries: observability.search_queries,
                 rejected_sources: observability.rejected_sources,
                 ...modelObs(),

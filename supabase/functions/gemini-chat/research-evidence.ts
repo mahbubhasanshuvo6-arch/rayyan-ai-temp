@@ -427,13 +427,21 @@ export function buildSearchQueries(message: string): string[] {
   const riverTopic = hasBangladeshContext && hasBangladeshWaterwayTarget;
   if (riverTopic) {
     // Phase 4O: target accountable Bangladesh river registries on fallbacks.
-    const base = english || buildFallbackQueries(message)[0] || (message ?? "").trim().slice(0, 220);
-    if (base) {
-      return [
-        base + " Bangladesh Water Development Board BWDB official river inventory",
-        base + " River Research Institute Bangladesh Ministry of Water Resources",
-      ];
+    // Phase 4P: per-entity targeted queries (cap 4), entity-specific
+    // BWDB fallback, topical PMC-style query. No generic org queries.
+    const entities: string[] = [];
+    const ent = (bn: RegExp, en: string) => { if (bn.test(combined) && !entities.includes(en)) entities.push(en); };
+    ent(/তেতুলিয়া|টেটুলিয়া|তেঁতুলিয়া|\btetulia\b/i, "Tetulia River");
+    ent(/শাহাবাজপুর|শাহবাজপুর|\bshahbazpur\b/i, "Shahbazpur Channel");
+    ent(/আন্ধার\s*মানিক|\bandhar\s*manik\b|\bandarmanik\b/i, "Andharmanik River");
+    ent(/(?<!আন্ধার\s)মানিক|\bmanik\b/i, "Manik River");
+    if (entities.length) {
+      const qs = entities.slice(0, 3).map((e) => e + " Bangladesh Meghna estuary discharge research");
+      qs.push(entities[0] + " site:bwdb.gov.bd Bangladesh Water Development Board");
+      return [...new Set(qs)].slice(0, 4);
     }
+    const base = english || buildFallbackQueries(message)[0] || (message ?? "").trim().slice(0, 220);
+    if (base) return [base + " Bangladesh river research", base + " site:bwdb.gov.bd"];
   }
   if (english) {
     const hints = sourceHintsFor(english, message);

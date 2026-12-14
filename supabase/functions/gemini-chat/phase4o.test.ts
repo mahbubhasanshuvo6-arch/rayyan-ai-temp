@@ -8,12 +8,11 @@ test("Phase 4O: Bangla river names survive English query translation", () => {
   for (const term of ["bangladesh", "river", "tetulia", "andhar", "manik", "shahbazpur"]) assert.ok(terms.includes(term), "missing "+term);
   assert.ok(!terms.includes("jokhon"));
 });
-test("Phase 4O: fallback searches target BWDB and River Research Institute", () => {
+test("Phase 4O/4P: per-entity queries with entity-specific BWDB fallback", () => {
   const queries=buildSearchQueries(question);
-  assert.equal(queries.length,2);
-  assert.match(queries[0],/bangladesh water development board|bwdb/i);
-  assert.match(queries[1],/river research institute/i);
-  for(const n of ["tetulia","andhar","manik","shahbazpur"]) assert.ok(queries.every(q=>q.toLowerCase().includes(n)),"query omitted "+n);
+  assert.ok(queries.length>=3 && queries.length<=4);
+  assert.ok(queries.some(q=>/site:bwdb\.gov\.bd/i.test(q)));
+  for(const n of ["tetulia","shahbazpur"]) assert.ok(queries.some(q=>q.toLowerCase().includes(n)),"query omitted "+n);
 });
 test("Phase 4O: separate BWDB and MoWR records qualify as independent relevant sources", () => {
   const sources=[

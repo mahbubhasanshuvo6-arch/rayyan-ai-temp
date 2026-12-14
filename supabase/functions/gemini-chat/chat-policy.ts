@@ -154,6 +154,9 @@ export function researchTrustTier(hostname: string): "A" | "B" | null {
   if (!host) return null;
   if (TRUSTED_RESEARCH_DOMAINS.some((domain) => host === domain || host.endsWith("." + domain))) return "A";
   if (ACADEMIC_PUBLISHER_DOMAINS.some((domain) => host === domain || host.endsWith("." + domain))) return "A";
+  // Phase 4P Balanced Trust: named university-journal hosts are Tier B
+  // candidates only — excerpt relevance + judge verification still required.
+  if (["ribarstvo.agr.hr"].some((d) => host === d || host.endsWith("." + d))) return "B";
   if (/\.gov(?:\.[a-z]{2})?$/.test(host)) return "B";
   if (/\.edu(?:\.[a-z]{2})?$/.test(host)) return "B";
   if (/\.ac\.[a-z]{2,}$/.test(host)) return "B";
