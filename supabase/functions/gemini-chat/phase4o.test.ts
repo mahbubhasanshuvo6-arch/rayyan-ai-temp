@@ -61,3 +61,13 @@ test("Phase 4O: both Bangla spellings distinguish Shahbazpur Channel from river"
 test("Phase 4O: an unsupported Shahbazpur River assertion remains unverified without a channel source", () => {
   assert.deepEqual(checkRiverClaims("Shahbazpur is a river",[]).flags.map(x=>x.river),["শাহাবাজপুর"]);
 });
+test("Phase 4O correction: Tetulia Upazila source does not verify Tetulia River", () => {
+  const src=[{url:"https://example.com/iccesd.pdf",title:"ICCESD",content:"Dahuk River in Tetulia Upazila, Panchagarh district flood study"}];
+  assert.deepEqual(checkRiverClaims("তেতুলিয়া নদী",src).flags.map(x=>x.river),["তেতুলিয়া"]);
+});
+test("Phase 4O correction: channel claim with channel source is not flagged; absence is not nonexistence", () => {
+  const pmc=[{url:"https://pmc.ncbi.nlm.nih.gov/articles/PMC10333623/",title:"PMC",content:"The Shahbazpur Channel is a distributary channel of the Lower Meghna"}];
+  assert.deepEqual(checkRiverClaims("শাহাবাজপুর একটি চ্যানেল।",pmc).flags,[]);
+  const f=checkRiverClaims("মানিক নদী",[]).flags;
+  assert.equal(f.length,1); assert.match(f[0].detail,/যাচাই করা হয়নি/);
+});

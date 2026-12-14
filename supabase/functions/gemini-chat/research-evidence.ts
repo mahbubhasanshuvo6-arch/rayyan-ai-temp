@@ -1343,6 +1343,10 @@ function hasWholeNameEvidence(haystack: string, spelling: string, candidate: str
   );
   let match: RegExpExecArray | null;
   while ((match = re.exec(haystack)) !== null) {
+    // Phase 4O relevance: a place-name mention (e.g. "Tetulia Upazila")
+    // is not evidence for a river of the same name.
+    const after = haystack.slice(match.index + match[0].length);
+    if (/^\s*(?:upazila|উপজেলা|district|জেলা|town|শহর)\b/iu.test(after)) continue;
     if (/^(?:মানিক|manik)$/iu.test((candidate ?? "").trim())) {
       const before = haystack.slice(0, match.index);
       if (/(?:আন্ধার|andhar)[\s-]*$/iu.test(before)) continue;
