@@ -417,7 +417,7 @@ function sourceHintsFor(englishQuery: string, message: string): string | null {
 export function buildSearchQueries(message: string): string[] {
   const english = translateSearchTerms(message);
   const combined = (message ?? "") + " " + english;
-  const riverTopic = /(?:নদী|নদীপথ|\\brivers?\\b|tetulia|andhar|manik|shahbazpur)/i.test(combined);
+  const riverTopic = /(?:নদী|নদীপথ|\brivers?\b|tetulia|andhar|manik|shahbazpur)/i.test(combined);
   if (riverTopic) {
     // Phase 4O: target accountable Bangladesh river registries on fallbacks.
     const base = english || buildFallbackQueries(message)[0] || (message ?? "").trim().slice(0, 220);
@@ -1326,19 +1326,19 @@ const RIVER_NAME_ALIASES: Record<string, string[]> = {
 
 /** Match a complete river name, not an arbitrary substring in a longer compound. */
 function hasWholeNameEvidence(haystack: string, spelling: string, candidate: string): boolean {
-  const escaped = (spelling ?? "").trim().split(/\\s+/)
-    .map((part) => [...part].map((ch) => ".+*?^$()|[]{}\\\\-".includes(ch) ? "\\" + ch : ch).join(""))
+  const escaped = (spelling ?? "").trim().split(/\s+/)
+    .map((part) => [...part].map((ch) => ".+*?^$()|[]{}\\-".includes(ch) ? "\\" + ch : ch).join(""))
     .join("\\s+");
   if (!escaped) return false;
   const re = new RegExp(
-    "(?<![\\\\p{L}\\\\p{M}\\\\p{N}])" + escaped + "(?![\\\\p{L}\\\\p{M}\\\\p{N}])",
+    "(?<![\\p{L}\\p{M}\\p{N}])" + escaped + "(?![\\p{L}\\p{M}\\p{N}])",
     "giu",
   );
   let match: RegExpExecArray | null;
   while ((match = re.exec(haystack)) !== null) {
     if (/^(?:মানিক|manik)$/iu.test((candidate ?? "").trim())) {
       const before = haystack.slice(0, match.index);
-      if (/(?:আন্ধার|andhar)[\\s-]*$/iu.test(before)) continue;
+      if (/(?:আন্ধার|andhar)[\s-]*$/iu.test(before)) continue;
     }
     return true;
   }
