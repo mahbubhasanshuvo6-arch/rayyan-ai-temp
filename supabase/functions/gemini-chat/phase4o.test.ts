@@ -36,3 +36,14 @@ test("Phase 4O: Tetulia spellings match complete supported source name", () => {
 test("Phase 4O: question and meta words are not extracted as river names", () => {
   assert.deepEqual(extractRiverMentions("এই উৎসে নদীর উল্লেখ নেই। “যখন” শব্দটি কি নদীর নাম হিসেবে গণ্য হবে?"),[]);
 });
+
+test("Phase 4O: Shahbazpur Channel is not accepted as a Shahbazpur River claim", () => {
+  const source=[{
+    url:"https://nodi.bwdb.gov.bd/RiverInfo/RiverDetailsFull?Rivers=818",
+    title:"Lower Meghna River Information",
+    content:"The lower Meghna has a middle flow known as Shahbazpur Channel and a western flow known as Tentulia Channel.",
+  }];
+  assert.deepEqual(checkRiverClaims("শাহাবাজপুর নদী",source).flags.map(x=>x.river),["শাহাবাজপুর"]);
+  assert.deepEqual(checkRiverClaims("Shahbazpur is a river",source).flags.map(x=>x.river),["শাহাবাজপুর"]);
+  assert.deepEqual(checkRiverClaims("শাহাবাজপুর নদী নয়; এটি একটি চ্যানেল।",source).flags,[]);
+});

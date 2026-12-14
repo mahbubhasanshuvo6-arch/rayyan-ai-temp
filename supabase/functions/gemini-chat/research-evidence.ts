@@ -1359,6 +1359,20 @@ export function checkRiverClaims(reply: string, sources: EvidenceSource[]): Rive
       detail: `‘${river}’ নদীর উল্লেখ কোনো প্রদত্ত উৎসে পাওয়া যায়নি — এই দাবিটি যাচাই করা হয়নি।`,
     });
   }
+  // Phase 4O: distinguish an officially classified channel from a river.
+  const shahbazpurName = "(?:শাহাবাজপুর|শাহবাজপুর|shahabazpur|shahbazpur)";
+  const shahbazpurRiverAssertion = new RegExp(
+    shahbazpurName + "(?:\\s+(?:একটি|এক|নাম|হল|হলো|হয়|is|a|an)){0,4}\\s+(?:নদী|river)(?!\\s*(?:নয়|না|নেই|not))",
+    "i",
+  ).test(reply ?? "");
+  const shahbazpurIsChannel = new RegExp(shahbazpurName + "\\s+(?:channel|চ্যানেল)", "i").test(haystack);
+  const shahbazpurIsListedAsRiver = new RegExp(shahbazpurName + "\\s+(?:river|নদী)", "i").test(haystack);
+  if (shahbazpurRiverAssertion && shahbazpurIsChannel && !shahbazpurIsListedAsRiver) {
+    flags.push({
+      river: "শাহাবাজপুর",
+      detail: "সরকারি উৎসে ‘Shahbazpur Channel’ হিসেবে শ্রেণিবদ্ধ; প্রদত্ত উৎসে এটিকে নদী হিসেবে সমর্থন করা হয়নি।",
+    });
+  }
   if (flags.length === 0) return { flags: [], warning: null };
   const warning =
     "\n\nসতর্কতা: এই উত্তরে নদী সম্পর্কে নিচের দাবিগুলো যাচাই করা হয়নি:\n" +
