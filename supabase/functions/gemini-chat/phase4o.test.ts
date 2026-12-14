@@ -47,3 +47,16 @@ test("Phase 4O: Shahbazpur Channel is not accepted as a Shahbazpur River claim",
   assert.deepEqual(checkRiverClaims("Shahbazpur is a river",source).flags.map(x=>x.river),["শাহাবাজপুর"]);
   assert.deepEqual(checkRiverClaims("শাহাবাজপুর নদী নয়; এটি একটি চ্যানেল।",source).flags,[]);
 });
+
+test("Phase 4O: both Bangla spellings distinguish Shahbazpur Channel from river", () => {
+  const source=[{
+    url:"https://nodi.bwdb.gov.bd/RiverInfo/RiverDetailsFull?Rivers=818",
+    title:"Lower Meghna River Information",
+    content:"The lower Meghna has a middle flow known as Shahbazpur Channel and a western flow known as Tentulia Channel.",
+  }];
+  assert.deepEqual(checkRiverClaims("শাহবাজপুর নদী",source).flags.map(x=>x.river),["শাহাবাজপুর"]);
+  assert.deepEqual(checkRiverClaims("শাহবাজপুর নদী নয়; এটি একটি চ্যানেল।",source).flags,[]);
+});
+test("Phase 4O: an unsupported Shahbazpur River assertion remains unverified without a channel source", () => {
+  assert.deepEqual(checkRiverClaims("Shahbazpur is a river",[]).flags.map(x=>x.river),["শাহাবাজপুর"]);
+});

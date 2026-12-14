@@ -1088,7 +1088,7 @@ const NON_RIVER_WORDS = new Set([
   // comma step-over extracted as river names ("পরিচিত নদীগুলোর",
   // "সহ বহু নদীতে", "যদিও ... নদী", "পাওয়া যায়", "বৃহৎ নদী"), plus the
   // ়-variant of বড় and region nouns (অঞ্চলের, v39).
-  "উপরের", "শাহাবাজপুর", "কোনও", "কি", "শব্দটি", "শব্দের", "নাম", "নামের", "নামটি", "উল্লেখ", "উল্লেখের", "দাবি", "দাবিটি", "গণ্য", "হবে",
+  "উপরের", "শাহাবাজপুর", "শাহবাজপুর", "কোনও", "কি", "শব্দটি", "শব্দের", "নাম", "নামের", "নামটি", "উল্লেখ", "উল্লেখের", "দাবি", "দাবিটি", "গণ্য", "হবে",
   "পরিচিত", "নিম্নলিখিত", "উল্লিখিত", "উল্লেখিত", "নিচের", "থাকা", "অবস্থায়", "অবস্থা", "যখন", "যখনই", "অন্য", "অন্যান্য", "একটি", "দুটি", "তিনটি", "চারটি", "পাঁচটি", "ছয়টি", "বহু", "যদিও", "যায়", "বৃহৎ", "বড়", "অঞ্চল", "অঞ্চলের",
   "এলাকা", "এলাকার", "সহ", "মাধ্যমে", "হিসেবে", "অনুযায়ী",
   "the", "a", "an", "this", "that", "these", "those", "some", "every", "main",
@@ -1361,16 +1361,23 @@ export function checkRiverClaims(reply: string, sources: EvidenceSource[]): Rive
   }
   // Phase 4O: distinguish an officially classified channel from a river.
   const shahbazpurName = "(?:শাহাবাজপুর|শাহবাজপুর|shahabazpur|shahbazpur)";
-  const shahbazpurRiverAssertion = new RegExp(
+  const shahbazpurAssertion = new RegExp(
     shahbazpurName + "(?:\\s+(?:একটি|এক|নাম|হল|হলো|হয়|is|a|an)){0,4}\\s+(?:নদী|river)(?!\\s*(?:নয়|না|নেই|not))",
     "i",
   ).test(reply ?? "");
   const shahbazpurIsChannel = new RegExp(shahbazpurName + "\\s+(?:channel|চ্যানেল)", "i").test(haystack);
   const shahbazpurIsListedAsRiver = new RegExp(shahbazpurName + "\\s+(?:river|নদী)", "i").test(haystack);
-  if (shahbazpurRiverAssertion && shahbazpurIsChannel && !shahbazpurIsListedAsRiver) {
+  if (shahbazpurAssertion && !shahbazpurIsListedAsRiver) {
+    // Remove the generic missing-name warning for this known waterway; its
+    // more precise river-vs-channel classification below replaces it.
+    for (let i = flags.length - 1; i >= 0; i--) {
+      if (/^(?:শাহাবাজপুর|শাহবাজপুর|shahabazpur|shahbazpur)$/i.test(flags[i].river)) flags.splice(i, 1);
+    }
     flags.push({
       river: "শাহাবাজপুর",
-      detail: "সরকারি উৎসে ‘Shahbazpur Channel’ হিসেবে শ্রেণিবদ্ধ; প্রদত্ত উৎসে এটিকে নদী হিসেবে সমর্থন করা হয়নি।",
+      detail: shahbazpurIsChannel
+        ? "সরকারি উৎসে ‘Shahbazpur Channel’ হিসেবে শ্রেণিবদ্ধ; প্রদত্ত উৎসে এটিকে নদী হিসেবে সমর্থন করা হয়নি।"
+        : "প্রদত্ত উৎসে ‘শাহাবাজপুর’কে নদী হিসেবে শনাক্ত বা সমর্থন করা হয়নি।",
     });
   }
   if (flags.length === 0) return { flags: [], warning: null };
