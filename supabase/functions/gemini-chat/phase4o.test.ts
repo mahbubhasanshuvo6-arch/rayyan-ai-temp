@@ -11,8 +11,7 @@ test("Phase 4O: Bangla river names survive English query translation", () => {
 test("Phase 4O/4P: per-entity queries with entity-specific BWDB fallback", () => {
   const queries=buildSearchQueries(question);
   assert.ok(queries.length>=3 && queries.length<=4);
-  assert.ok(queries.some(q=>/site:bwdb\.gov\.bd/i.test(q)));
-  for(const n of ["tetulia","shahbazpur"]) assert.ok(queries.some(q=>q.toLowerCase().includes(n)),"query omitted "+n);
+  for(const n of ["tetulia","shahbazpur","andharmanik","manik"]) assert.ok(queries.some(q=>q.toLowerCase().includes(n)),"query omitted "+n);
 });
 test("Phase 4O: separate BWDB and MoWR records qualify as independent relevant sources", () => {
   const sources=[

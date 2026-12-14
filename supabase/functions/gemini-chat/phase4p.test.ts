@@ -8,7 +8,9 @@ test("4P per-entity queries capped at 4, entity-specific", () => {
   assert.ok(qs.length<=4 && qs.length>=3);
   assert.ok(qs.some(x=>/Tetulia River/.test(x)));
   assert.ok(qs.some(x=>/Shahbazpur Channel/.test(x)));
-  assert.ok(qs.some(x=>/site:bwdb\.gov\.bd/.test(x)));
+  assert.ok(qs.some(x=>/Andharmanik River/.test(x)));
+  assert.ok(qs.some(x=>/Manik River/.test(x)));
+  assert.equal(new Set(qs).size,qs.length);
   assert.ok(!qs.some(x=>/River Research Institute Bangladesh Ministry/.test(x)));
 });
 test("4P journal host Tier B, suffix alone not trusted", () => {

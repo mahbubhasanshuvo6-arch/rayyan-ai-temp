@@ -436,8 +436,7 @@ export function buildSearchQueries(message: string): string[] {
     ent(/আন্ধার\s*মানিক|\bandhar\s*manik\b|\bandarmanik\b/i, "Andharmanik River");
     ent(/(?<!আন্ধার\s)মানিক|\bmanik\b/i, "Manik River");
     if (entities.length) {
-      const qs = entities.slice(0, 3).map((e) => e + " Bangladesh Meghna estuary discharge research");
-      qs.push(entities[0] + " site:bwdb.gov.bd Bangladesh Water Development Board");
+      const qs = entities.slice(0, 4).map((e) => e + " Bangladesh Meghna estuary discharge research");
       return [...new Set(qs)].slice(0, 4);
     }
     const base = english || buildFallbackQueries(message)[0] || (message ?? "").trim().slice(0, 220);
