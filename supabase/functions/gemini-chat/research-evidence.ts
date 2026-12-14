@@ -384,13 +384,13 @@ export function translateSearchTerms(message: string): string {
       continue;
     }
     const stem = stemBanglaSearchToken(token);
-    const en = BN_EN_TERMS[stem] ?? BN_EN_TERMS[token];
+    const en = BN_EN_TERMS[token] ?? BN_EN_TERMS[stem];
     if (en) {
       for (const w of en.split(" ")) if (!out.includes(w)) out.push(w);
     }
   }
   // Preserve Bangladesh context even when the country token is filtered as a stopword.
-  if (/বাংলাদেশ|\bbangladesh\b/i.test(message ?? "") && !out.includes("bangladesh")) {
+  if (/বাংলাদেশ|\bbangladesh\b/i.test(message ?? "") && !out.some((w) => w.toLowerCase() === "bangladesh")) {
     out.push("bangladesh");
   }
 
