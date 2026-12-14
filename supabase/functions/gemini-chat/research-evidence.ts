@@ -1068,6 +1068,7 @@ const NON_RIVER_WORDS = new Set([
   // comma step-over extracted as river names ("পরিচিত নদীগুলোর",
   // "সহ বহু নদীতে", "যদিও ... নদী", "পাওয়া যায়", "বৃহৎ নদী"), plus the
   // ়-variant of বড় and region nouns (অঞ্চলের, v39).
+  "উপরের", "শাহাবাজপুর",
   "পরিচিত", "নিম্নলিখিত", "উল্লিখিত", "উল্লেখিত", "নিচের", "থাকা", "অবস্থায়", "অবস্থা", "যখন", "যখনই", "অন্য", "অন্যান্য", "একটি", "দুটি", "তিনটি", "চারটি", "পাঁচটি", "ছয়টি", "বহু", "যদিও", "যায়", "বৃহৎ", "বড়", "অঞ্চল", "অঞ্চলের",
   "এলাকা", "এলাকার", "সহ", "মাধ্যমে", "হিসেবে", "অনুযায়ী",
   "the", "a", "an", "this", "that", "these", "those", "some", "every", "main",
@@ -1157,7 +1158,21 @@ export function extractRiverMentions(reply: string): string[] {
     if (!banglaAnchor && !englishAnchor) continue;
     if (i === 0) continue;
     let anchorIdx = i - 1;
-    let name = riverNameFromToken(tokens[anchorIdx]);
+    let name: string | null = null;
+    // Phase 4N: keep the spaced compound "আন্ধার মানিক" intact so the
+    // existing source alias can validate it; standalone "মানিক" remains
+    // subject to normal source-evidence checking.
+    if (
+      banglaAnchor &&
+      anchorIdx > 0 &&
+      tokens[anchorIdx - 1] === "আন্ধার" &&
+      /^মানিক(?:ের|ে|র)?$/.test(tokens[anchorIdx])
+    ) {
+      name = "আন্ধার মানিক";
+      anchorIdx -= 1;
+    } else {
+      name = riverNameFromToken(tokens[anchorIdx]);
+    }
     if (!name && banglaAnchor) {
       // Phase 4A recall: "পশুর, মধুমতি, গোরাই ইত্যাদি ছোট নদী" — an
       // adjective (ছোট/বড়/প্রধান) and/or ইত্যাদি sits between the comma
