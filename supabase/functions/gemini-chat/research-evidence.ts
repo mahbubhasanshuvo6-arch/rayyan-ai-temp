@@ -417,7 +417,9 @@ function sourceHintsFor(englishQuery: string, message: string): string | null {
 export function buildSearchQueries(message: string): string[] {
   const english = translateSearchTerms(message);
   const combined = (message ?? "") + " " + english;
-  const riverTopic = /(?:নদী|নদীপথ|\brivers?\b|tetulia|andhar|manik|shahbazpur)/i.test(combined);
+  const hasBangladeshContext = /বাংলাদেশ|\bbangladesh\b/i.test(combined);
+  const hasBangladeshWaterwayTarget = /(?:তেতুলিয়া|টেটুলিয়া|তেঁতুলিয়া|আন্ধার|মানিক|শাহাবাজপুর|শাহবাজপুর|\btetulia\b|\bandhar\b|\bmanik\b|\bshahbazpur\b|নদী|নদীপথ|\brivers?\b)/i.test(combined);
+  const riverTopic = hasBangladeshContext && hasBangladeshWaterwayTarget;
   if (riverTopic) {
     // Phase 4O: target accountable Bangladesh river registries on fallbacks.
     const base = english || buildFallbackQueries(message)[0] || (message ?? "").trim().slice(0, 220);
@@ -1362,7 +1364,7 @@ export function checkRiverClaims(reply: string, sources: EvidenceSource[]): Rive
   // Phase 4O: distinguish an officially classified channel from a river.
   const shahbazpurName = "(?:শাহাবাজপুর|শাহবাজপুর|shahabazpur|shahbazpur)";
   const shahbazpurAssertion = new RegExp(
-    shahbazpurName + "(?:\\s+(?:একটি|এক|নাম|হল|হলো|হয়|is|a|an)){0,4}\\s+(?:নদী|river)(?!\\s*(?:নয়|না|নেই|not))",
+    shahbazpurName + "(?:\\s+(?:একটি|এক|নাম|হল|হলো|হয়|is|a|an)){0,4}\\s+(?:নদী(?![\\u0980-\\u09FF])|river\\b)(?!\\s*(?:নয়|না|নেই|হয়নি|not\\b))",
     "i",
   ).test(reply ?? "");
   const shahbazpurIsChannel = new RegExp(shahbazpurName + "\\s+(?:channel|চ্যানেল)", "i").test(haystack);

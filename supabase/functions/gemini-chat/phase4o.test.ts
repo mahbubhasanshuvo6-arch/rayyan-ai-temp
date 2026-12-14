@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { assessResearchSources, buildSearchQueries, checkRiverClaims, extractRiverMentions, translateSearchTerms } from "./research-evidence.ts";
+import { assessResearchSources } from "./chat-policy.ts";
+import { buildSearchQueries, checkRiverClaims, extractRiverMentions, translateSearchTerms } from "./research-evidence.ts";
 const question = "বাংলাদেশের নদী তেতুলিয়া, টেটুলিয়া ও আন্ধার মানিক সম্পর্কে তথ্য দাও। শাহাবাজপুর ও মানিক কি নদীর নাম? “যখন” শব্দটি কি নদীর নাম হিসেবে গণ্য হবে? প্রতিটি দাবির উৎসসহ যাচাই করো।";
 test("Phase 4O: Bangla river names survive English query translation", () => {
   const terms = translateSearchTerms(question).split(/\s+/);
