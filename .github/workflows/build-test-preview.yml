@@ -87,6 +87,9 @@ jobs:
       - name: Agent SSRF URL validation tests
         run: node --experimental-strip-types --test supabase/functions/agent-run/ssrf.test.ts
 
+      - name: Agent risk classification tests
+        run: node --experimental-strip-types --test supabase/functions/agent-run/risk.test.ts
+
       - name: Documents unit tests
         run: node --experimental-strip-types --test supabase/functions/process-document/documents.test.ts
 
