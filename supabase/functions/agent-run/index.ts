@@ -1,5 +1,6 @@
 // agent-run: plan-time tool validation removed; input validated at execution.
 import { createClient, type SupabaseClient } from "npm:@supabase/supabase-js@2";
+import { assessRisk } from "./risk.ts";
 import { taskOutcome } from "./completion.ts";
 import { extractJsonObject, parseJsonLenient, planDiagnostics } from "./plan.ts";
 import { isPublicUrl, isPublicIPv4, isPublicIPv6 } from "./ssrf.ts";
@@ -643,12 +644,6 @@ function buildApprovalPreview(tool: string, input: Json): string {
   return parts.join("\n").slice(0, 8000);
 }
 
-function assessRisk(tool: string): "low" | "medium" | "high" {
-  switch (tool) {
-    case "save_memory": return "medium";
-    default: return "medium";
-  }
-}
 
 async function runTask(admin: Admin, userId: string, taskId: string): Promise<Response> {
   const started = nowMs();
