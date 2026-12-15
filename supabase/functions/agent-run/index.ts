@@ -695,7 +695,16 @@ async function runTask(admin: Admin, userId: string, taskId: string): Promise<Re
         break;
       }
 
-      if (tool.requiresApproval) {
+      // Phase 4T-B: mandatory risk enforcement. Critical is blocked
+      // outright (approval cannot override); high requires approval
+      // even if requiresApproval disagrees (safer decision wins).
+      let risk: string;
+      try { risk = assessRisk(step.tool); } catch { risk = "critical"; }
+      if (risk === "critical" || !["low","medium","high"].includes(risk)) {
+        await failTask(admin, userId, taskId, "This step was blocked by the safety policy.");
+        break;
+      }
+      if (tool.requiresApproval || risk === "high") {
         const currentInputHash = await sha256HexAsync(canonicalJSON(step.input));
         const { data: approval } = await admin
           .from("agent_approvals")
