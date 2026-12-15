@@ -1,6 +1,6 @@
 // agent-run: plan-time tool validation removed; input validated at execution.
 import { createClient, type SupabaseClient } from "npm:@supabase/supabase-js@2";
-import { assessRisk } from "./risk.ts";
+import { assessRisk, enforceRisk } from "./risk.ts";
 import { taskOutcome } from "./completion.ts";
 import { extractJsonObject, parseJsonLenient, planDiagnostics } from "./plan.ts";
 import { isPublicUrl, isPublicIPv4, isPublicIPv6 } from "./ssrf.ts";
@@ -698,13 +698,13 @@ async function runTask(admin: Admin, userId: string, taskId: string): Promise<Re
       // Phase 4T-B: mandatory risk enforcement. Critical is blocked
       // outright (approval cannot override); high requires approval
       // even if requiresApproval disagrees (safer decision wins).
-      let risk: string;
-      try { risk = assessRisk(step.tool); } catch { risk = "critical"; }
-      if (risk === "critical" || !["low","medium","high"].includes(risk)) {
+      const gate = enforceRisk({ tool: step.tool, requiresApproval: false,
+        approval: { status: "approved", input_hash: "" }, currentInputHash: "", quotaAllowed: true });
+      if (gate === "blocked") {
         await failTask(admin, userId, taskId, "This step was blocked by the safety policy.");
         break;
       }
-      if (tool.requiresApproval || risk === "high") {
+      if (tool.requiresApproval || assessRisk(step.tool) === "high") {
         const currentInputHash = await sha256HexAsync(canonicalJSON(step.input));
         const { data: approval } = await admin
           .from("agent_approvals")
