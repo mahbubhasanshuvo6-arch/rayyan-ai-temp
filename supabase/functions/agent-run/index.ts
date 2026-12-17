@@ -98,7 +98,7 @@ function json(body: Json, status = 200): Response {
 }
 
 function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
-  let timer: number | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
   const limit = new Promise<never>((_, reject) => {
     timer = setTimeout(() => reject(new AgentError("The step took too long and was stopped.", true)), ms);
   });
