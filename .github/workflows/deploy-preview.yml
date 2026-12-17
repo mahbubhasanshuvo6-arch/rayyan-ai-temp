@@ -1,18 +1,6 @@
 name: Deploy Preview Worker
 on:
   workflow_dispatch: {}
-  push:
-    branches:
-      - build-test/preview-01
-    paths:
-      - ".github/workflows/deploy-preview.yml"
-      - "wrangler.preview.toml"
-      - "workers/**"
-      - "src/**"
-      - "public/**"
-      - "package.json"
-      - "package-lock.json"
-      - "vite.config.*"
 
 permissions:
   contents: read
