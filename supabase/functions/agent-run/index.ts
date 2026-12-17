@@ -2,6 +2,7 @@
 import { createClient, type SupabaseClient } from "npm:@supabase/supabase-js@2";
 import { assessRisk, enforceRiskWithQuota } from "./risk.ts";
 import { taskOutcome } from "./completion.ts";
+import { verifyTaskSteps } from "./verification.ts";
 import { extractJsonObject, parseJsonLenient, planDiagnostics } from "./plan.ts";
 import { isPublicUrl, isPublicIPv4, isPublicIPv6 } from "./ssrf.ts";
 
@@ -606,24 +607,56 @@ async function createTask(admin: Admin, userId: string, body: Json): Promise<Res
 }
 
 async function finishTask(admin: Admin, userId: string, taskId: string) {
-  const { data: done } = await admin
+  const { data: steps, error: stepsErr } = await admin
     .from("agent_steps")
-    .select("title, output")
+    .select("title, tool, input, output, status")
     .eq("task_id", taskId)
-    .eq("status", "succeeded")
     .order("position", { ascending: true });
-  const result = (done ?? [])
-    .map((s) => `${s.title}: ${isObject(s.output) ? String(s.output.summary ?? "") : ""}`)
+  if (stepsErr) throw stepsErr;
+
+  const allSteps = steps ?? [];
+  const result = allSteps
+    .filter((step) => step.status === "succeeded")
+    .map((step) => `${step.title}: ${isObject(step.output) ? String(step.output.summary ?? "") : ""}`)
     .join("\n\n")
     .slice(0, LIMITS.resultMaxChars);
-  await admin
+
+  const verification = verifyTaskSteps(allSteps.map((step) => ({
+    tool: step.tool,
+    input: step.input,
+    output: step.output,
+    status: step.status,
+  })));
+
+  const { error: updateErr } = await admin
     .from("agent_tasks")
-    .update({ status: "completed", result, error: null, updated_at: iso(nowMs()) })
+    .update({
+      status: "completed",
+      result,
+      error: null,
+      verified: verification.verified,
+      updated_at: iso(nowMs()),
+    })
     .eq("id", taskId)
     .eq("user_id", userId);
-  await logEvent(admin, userId, taskId, null, "status", "Task completed.");
-}
+  if (updateErr) throw updateErr;
 
+  await logEvent(admin, userId, taskId, null, "status", "Task completed.");
+  await logEvent(
+    admin,
+    userId,
+    taskId,
+    null,
+    "info",
+    verification.verified
+      ? "Task result independently verified."
+      : "Task completed; independent verification was not granted.",
+    {
+      verification_status: verification.status,
+      verification_reason: verification.reason,
+    },
+  );
+}
 async function failTask(admin: Admin, userId: string, taskId: string, message: string) {
   await admin
     .from("agent_tasks")
