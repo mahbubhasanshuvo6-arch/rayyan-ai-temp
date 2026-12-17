@@ -31,3 +31,35 @@ export function enforceRisk(input: {
   if (!input.quotaAllowed) return "blocked";
   return "execute";
 }
+
+
+// Phase 4T-G: use the real approval/hash decision before consuming quota,
+// then enforce the actual quota result before allowing execution.
+export async function enforceRiskWithQuota(input: {
+  tool: string;
+  requiresApproval: boolean;
+  approval: { status: string; input_hash: string } | null;
+  currentInputHash: string;
+  consumeQuota: () => Promise<boolean>;
+  classify?: (tool: string) => string;
+}): Promise<EnforcementDecision> {
+  const approvalDecision = enforceRisk({
+    tool: input.tool,
+    requiresApproval: input.requiresApproval,
+    approval: input.approval,
+    currentInputHash: input.currentInputHash,
+    quotaAllowed: true,
+    classify: input.classify,
+  });
+  if (approvalDecision !== "execute") return approvalDecision;
+
+  const quotaAllowed = await input.consumeQuota();
+  return enforceRisk({
+    tool: input.tool,
+    requiresApproval: input.requiresApproval,
+    approval: input.approval,
+    currentInputHash: input.currentInputHash,
+    quotaAllowed,
+    classify: input.classify,
+  });
+}

@@ -1,6 +1,6 @@
 // agent-run: plan-time tool validation removed; input validated at execution.
 import { createClient, type SupabaseClient } from "npm:@supabase/supabase-js@2";
-import { assessRisk, enforceRisk } from "./risk.ts";
+import { assessRisk, enforceRiskWithQuota } from "./risk.ts";
 import { taskOutcome } from "./completion.ts";
 import { extractJsonObject, parseJsonLenient, planDiagnostics } from "./plan.ts";
 import { isPublicUrl, isPublicIPv4, isPublicIPv6 } from "./ssrf.ts";
@@ -695,60 +695,67 @@ async function runTask(admin: Admin, userId: string, taskId: string): Promise<Re
         break;
       }
 
-      // Phase 4T-B: mandatory risk enforcement. Critical is blocked
-      // outright (approval cannot override); high requires approval
-      // even if requiresApproval disagrees (safer decision wins).
-      const gate = enforceRisk({ tool: step.tool, requiresApproval: false,
-        approval: { status: "approved", input_hash: "" }, currentInputHash: "", quotaAllowed: true });
+      // Phase 4T-G: enforce real approval data and consume quota only
+      // after the approval/hash gate succeeds. Critical remains fail-closed.
+      const requiresApproval = tool.requiresApproval || assessRisk(step.tool) === "high";
+      const currentInputHash = requiresApproval
+        ? await sha256HexAsync(canonicalJSON(step.input))
+        : "";
+      const { data: approval } = requiresApproval
+        ? await admin
+            .from("agent_approvals")
+            .select("id, status, input_hash")
+            .eq("step_id", step.id)
+            .eq("user_id", userId)
+            .order("created_at", { ascending: false })
+            .limit(1)
+            .maybeSingle()
+        : { data: null };
+
+      let quotaAllowed: boolean | null = null;
+      const gate = await enforceRiskWithQuota({
+        tool: step.tool,
+        requiresApproval,
+        approval: approval ? { status: approval.status, input_hash: approval.input_hash } : null,
+        currentInputHash,
+        consumeQuota: async () => {
+          quotaAllowed = await consumeQuota(admin, userId, "tool_call_hour", LIMITS.toolCallsPerHour);
+          return quotaAllowed;
+        },
+      });
+
       if (gate === "blocked") {
-        await failTask(admin, userId, taskId, "This step was blocked by the safety policy.");
+        const message = approval?.status === "approved" && approval.input_hash !== currentInputHash
+          ? "The step input changed after approval. The task was stopped for safety."
+          : quotaAllowed === false
+            ? "You have reached the hourly tool call limit."
+            : "This step was blocked by the safety policy.";
+        await failTask(admin, userId, taskId, message);
         break;
       }
-      if (tool.requiresApproval || assessRisk(step.tool) === "high") {
-        const currentInputHash = await sha256HexAsync(canonicalJSON(step.input));
-        const { data: approval } = await admin
-          .from("agent_approvals")
-          .select("id, status, input_hash")
-          .eq("step_id", step.id)
-          .eq("user_id", userId)
-          .order("created_at", { ascending: false })
-          .limit(1)
-          .maybeSingle();
 
-        if (approval?.status === "approved") {
-          if (approval.input_hash !== currentInputHash) {
-            await failTask(admin, userId, taskId, "The step input changed after approval. The task was stopped for safety.");
-            break;
-          }
-        } else {
-          if (!approval || approval.status === "rejected") {
-            const preview = buildApprovalPreview(step.tool, step.input);
-            const { error: apErr } = await admin.from("agent_approvals").insert({
-              task_id: taskId,
-              step_id: step.id,
-              user_id: userId,
-              action_summary: `${step.title} (${step.tool})`.slice(0, 1000),
-              risk: assessRisk(step.tool),
-              status: "pending",
-              preview,
-              input_hash: currentInputHash,
-            });
-            if (apErr) throw apErr;
-          }
-          await admin.from("agent_steps").update({ status: "awaiting_approval" }).eq("id", step.id);
-          await admin
-            .from("agent_tasks")
-            .update({ status: "awaiting_approval", updated_at: iso(nowMs()) })
-            .eq("id", taskId)
-            .eq("lock_token", lock);
-          await logEvent(admin, userId, taskId, step.id, "approval_requested", `Your approval is needed: ${step.title}`);
-          break;
+      if (gate === "awaiting_approval") {
+        if (!approval || approval.status === "rejected") {
+          const preview = buildApprovalPreview(step.tool, step.input);
+          const { error: apErr } = await admin.from("agent_approvals").insert({
+            task_id: taskId,
+            step_id: step.id,
+            user_id: userId,
+            action_summary: `${step.title} (${step.tool})`.slice(0, 1000),
+            risk: assessRisk(step.tool),
+            status: "pending",
+            preview,
+            input_hash: currentInputHash,
+          });
+          if (apErr) throw apErr;
         }
-      }
-
-      const toolAllowed = await consumeQuota(admin, userId, "tool_call_hour", LIMITS.toolCallsPerHour);
-      if (!toolAllowed) {
-        await failTask(admin, userId, taskId, "You have reached the hourly tool call limit.");
+        await admin.from("agent_steps").update({ status: "awaiting_approval" }).eq("id", step.id);
+        await admin
+          .from("agent_tasks")
+          .update({ status: "awaiting_approval", updated_at: iso(nowMs()) })
+          .eq("id", taskId)
+          .eq("lock_token", lock);
+        await logEvent(admin, userId, taskId, step.id, "approval_requested", `Your approval is needed: ${step.title}`);
         break;
       }
 
