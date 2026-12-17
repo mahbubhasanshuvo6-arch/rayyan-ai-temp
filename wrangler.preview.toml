@@ -22,3 +22,5 @@ SUPABASE_PUBLISHABLE_KEY = "sb_publishable_4dC6pxa2aStfaR1kQI6xEA_2uXW6nuk"
 
 [triggers]
 crons = ["*/15 * * * *"]
+
+# 4T-G preview deploy trigger (no runtime configuration change).
