@@ -1,7 +1,7 @@
 // agent-run: plan-time tool validation removed; input validated at execution.
 import { createClient, type SupabaseClient } from "npm:@supabase/supabase-js@2";
 import { assessRisk, enforceRiskWithQuota } from "./risk.ts";
-import { taskOutcome } from "./completion.ts";
+import { completionGuard, taskOutcome } from "./completion.ts";
 import { verifyTaskSteps } from "./verification.ts";
 import { extractJsonObject, parseJsonLenient, planDiagnostics } from "./plan.ts";
 import { isPublicUrl, isPublicIPv4, isPublicIPv6 } from "./ssrf.ts";
@@ -606,7 +606,7 @@ async function createTask(admin: Admin, userId: string, body: Json): Promise<Res
   return json({ task: queued }, 201);
 }
 
-async function finishTask(admin: Admin, userId: string, taskId: string) {
+async function finishTask(admin: Admin, userId: string, taskId: string, lockToken: string) {
   const { data: steps, error: stepsErr } = await admin
     .from("agent_steps")
     .select("title, tool, input, output, status")
@@ -628,7 +628,8 @@ async function finishTask(admin: Admin, userId: string, taskId: string) {
     status: step.status,
   })));
 
-  const { error: updateErr } = await admin
+  const guard = completionGuard(lockToken);
+  const { data: completed, error: updateErr } = await admin
     .from("agent_tasks")
     .update({
       status: "completed",
@@ -638,8 +639,15 @@ async function finishTask(admin: Admin, userId: string, taskId: string) {
       updated_at: iso(nowMs()),
     })
     .eq("id", taskId)
-    .eq("user_id", userId);
+    .eq("user_id", userId)
+    .eq("status", guard.status)
+    .eq("lock_token", guard.lock_token)
+    .select("id")
+    .maybeSingle();
   if (updateErr) throw updateErr;
+  // Stop/reclaim may have changed the status or lease while steps were read.
+  // A late worker must not overwrite cancellation or another worker's claim.
+  if (!completed) return;
 
   await logEvent(admin, userId, taskId, null, "status", "Task completed.");
   await logEvent(
@@ -717,7 +725,7 @@ async function runTask(admin: Admin, userId: string, taskId: string): Promise<Re
         if (taskOutcome((outcomes ?? []).map((s) => s.status)) === "fail") {
           await failTask(admin, userId, taskId, "No steps finished, so there is no result to show.");
         } else {
-          await finishTask(admin, userId, taskId);
+          await finishTask(admin, userId, taskId, lock);
         }
         break;
       }
