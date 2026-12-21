@@ -15,3 +15,8 @@ test("phase4s: সরাসরি not flagged, কাবুল still flagged", (
   const k = checkRiverClaims("কাবুল নদী বড়।", []);
   assert.equal(k.flags.length > 0, true);
 });
+test("phase4t: ধরণ/মূলত/থাকায় not flagged, কাবুল flagged", () => {
+  const r = checkRiverClaims("এই ধরণ মূলত থাকায় সরাসরি বাংলাদেশের বরং স্বতন্ত্র নদীতে পড়ে।", []);
+  assert.deepEqual(r.flags.map((f) => f.river), []);
+  assert.equal(checkRiverClaims("কাবুল নদী বড়।", []).flags.length > 0, true);
+});
