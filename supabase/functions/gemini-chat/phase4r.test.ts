@@ -8,3 +8,10 @@ test("4R FP stopwords বাংলাদেশের/বরং/স্বতন�
 test("4R real unknown river still flagged", () => {
   assert.ok(checkRiverClaims("কাবুল নদী",src).flags.length>=1);
 });
+
+test("phase4s: সরাসরি not flagged, কাবুল still flagged", () => {
+  const r = checkRiverClaims("এটি সরাসরি বাংলাদেশের বরং স্বতন্ত্র শাখা নদীতে পড়ে।", []);
+  assert.deepEqual(r.flags.map((f) => f.river), []);
+  const k = checkRiverClaims("কাবুল নদী বড়।", []);
+  assert.equal(k.flags.length > 0, true);
+});
