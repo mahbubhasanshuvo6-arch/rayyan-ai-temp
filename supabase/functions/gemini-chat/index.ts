@@ -3540,18 +3540,23 @@ Deno.serve(async (req: Request) => {
             // from Bangla queries). buildSearchQueries falls back to the
             // keyword variants for non-Bangla messages.
             const entityQueries = buildSearchQueries(message);
+            // Phase 4Y: entity queries are independent and all run for
+            // coverage (Phase 4Q), so fetch them in parallel and merge
+            // in the original order. Depth/attempt accounting unchanged.
+            const plannedQueries: Array<{ query: string; depth: string }> = [];
             for (let qi = 0; qi < entityQueries.length; qi++) {
-              const fallbackQuery = entityQueries[qi];
               if (!shouldRetrySearch(sourceAssessment.sufficient, searchAttempts, undefined, entityQueries.length - qi)) break;
               searchAttempts += 1;
-              const depth = searchAttempts >= 3 ? "advanced" : "basic";
-              searchQueries.push(fallbackQuery);
-              const ftav = await tavilySearch(fallbackQuery, 8, depth);
+              plannedQueries.push({ query: entityQueries[qi], depth: searchAttempts >= 3 ? "advanced" : "basic" });
+              searchQueries.push(entityQueries[qi]);
+            }
+            const entityResults = await Promise.all(plannedQueries.map((pq) => tavilySearch(pq.query, 8, pq.depth)));
+            for (const ftav of entityResults) {
               void logUsage(supabase, "tavily", "tavily-search", "web_search", 0, 0, 0, ftav.ok ? "success" : "error", ftav.error, userId, ownerLabel);
               if (!ftav.ok) continue;
               allSearchResults = mergeSearchResults(allSearchResults, filterTavilyResults(ftav.results));
-              sourceAssessment = assessResearchSources(allSearchResults, message, englishSearchTerms);
             }
+            if (plannedQueries.length) sourceAssessment = assessResearchSources(allSearchResults, message, englishSearchTerms);
             if (!sourceAssessment.sufficient) {
               const rejectionCounts = countRejectionReasons(sourceAssessment.rejectedReasons);
               const leadSources = allSearchResults.slice(0, 8).map((r) => {
