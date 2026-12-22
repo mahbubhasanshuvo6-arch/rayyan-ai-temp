@@ -25,3 +25,8 @@ test("phase4u: একই/আলাদা/সরকারী not flagged, কা�
   assert.deepEqual(r.flags.map((f) => f.river), []);
   assert.equal(checkRiverClaims("কাবুল নদী বড়।", []).flags.length > 0, true);
 });
+test("phase4v: স্থানীয় batch not flagged, কাবুল flagged", () => {
+  const r = checkRiverClaims("স্থানীয় আঞ্চলিক জাতীয় আন্তর্জাতিক দেশীয় দীর্ঘতম প্রভৃতি নামক ধরনের অনেক কিছু সকল নদীতে পড়ে।", []);
+  assert.deepEqual(r.flags.map((f) => f.river), []);
+  assert.equal(checkRiverClaims("কাবুল নদী বড়।", []).flags.length > 0, true);
+});
