@@ -3543,7 +3543,7 @@ Deno.serve(async (req: Request) => {
             // Phase 4Y: entity queries are independent and all run for
             // coverage (Phase 4Q), so fetch them in parallel and merge
             // in the original order. Depth/attempt accounting unchanged.
-            const plannedQueries: Array<{ query: string; depth: string }> = [];
+            const plannedQueries: Array<{ query: string; depth: "basic" | "advanced" }> = [];
             for (let qi = 0; qi < entityQueries.length; qi++) {
               if (!shouldRetrySearch(sourceAssessment.sufficient, searchAttempts, undefined, entityQueries.length - qi)) break;
               searchAttempts += 1;
