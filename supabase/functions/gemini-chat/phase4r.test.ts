@@ -30,3 +30,8 @@ test("phase4v: স্থানীয় batch not flagged, কাবুল flagg
   assert.deepEqual(r.flags.map((f) => f.river), []);
   assert.equal(checkRiverClaims("কাবুল নদী বড়।", []).flags.length > 0, true);
 });
+test("phase4w: each of 12 stopwords individually", () => {
+  for (const w of ["স্থানীয়","আঞ্চলিক","জাতীয়","আন্তর্জাতিক","দেশীয়","দীর্ঘতম","প্রভৃতি","নামক","ধরনের","অনেক","কিছু","সকল"]) {
+    assert.deepEqual(checkRiverClaims(w + " নদীতে পড়ে।", []).flags.map((f) => f.river), [], w);
+  }
+});
