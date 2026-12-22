@@ -35,3 +35,7 @@ test("phase4w: each of 12 stopwords individually", () => {
     assert.deepEqual(checkRiverClaims(w + " নদীতে পড়ে।", []).flags.map((f) => f.river), [], w);
   }
 });
+test("phase4y-fp: বৃহত্তম/বৈশিষ্ট্যের/যা not flagged, কাবুল flagged", () => {
+  assert.deepEqual(checkRiverClaims("বৃহত্তম বৈশিষ্ট্যের যা নদীতে পড়ে।", []).flags.map((f) => f.river), []);
+  assert.equal(checkRiverClaims("কাবুল নদী বড়।", []).flags.length > 0, true);
+});
