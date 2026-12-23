@@ -805,7 +805,7 @@ function tokensOf(text: string): string[] {
 function cleanInstitutionName(raw: string): string {
   const segments = (raw ?? "").split(/[,;]/);
   let name = segments[segments.length - 1].trim();
-  name = name.replace(/^(আর|এবং|তবে|কিন্তু|যেমন|এছাড়া|এছাড়াও|আবার|তাই|so|and|but|however|also|moreover)\s+/i, "");
+  name = name.replace(/^(আর|এবং|তবে|কিন্তু|যেমন|এছাড়া|এছাড়াও|আবার|তাই|বর্ণিত|so|and|but|however|also|moreover)(?:[\s,，、:：—–-]+|$)/i, "");
   const words = name.split(/\s+/).filter(Boolean);
   const cut: string[] = [];
   for (const w of words) {
