@@ -7,6 +7,7 @@ import {
   countRejectionReasons,
   downgradeVerifiedText,
   extractRelevantPassage,
+  extractInstitutionClaims,
   findUnsupportedCitations,
   MODEL_VISIBLE_SOURCES,
   mergeSearchResults,
@@ -302,4 +303,23 @@ test("unsupported citations are flagged by the negative control only (MEDIUM-03)
     findUnsupportedCitations("১৯৭১ সালের ২৫ মার্চ অপারেশন সার্চলাইট শুরু হয় [1]। Cricket World Cup final match report [2]।", shown),
     [2],
   );
+});
+
+
+test("institution attribution cleanup strips Bangla connector prefixes without damaging real names", () => {
+  const cases = [
+    "তাই— কৃষি মন্ত্রণালয় জানিয়েছে যে নতুন নির্দেশনা প্রকাশিত হয়েছে।",
+    "বর্ণিত, কৃষি মন্ত্রণালয় জানিয়েছে যে নতুন নির্দেশনা প্রকাশিত হয়েছে।",
+    "তাই: Bangladesh Fisheries Research Institute (BFRI) reported the result.",
+  ];
+  for (const reply of cases) {
+    const claims = extractInstitutionClaims(reply);
+    assert.ok(claims.length > 0, `expected an institution claim for: ${reply}`);
+    assert.ok(claims.every((claim) => !/^(তাই|বর্ণিত)[\s,，、:：—–-]*/i.test(claim.institution)));
+  }
+
+  const genuine = extractInstitutionClaims(
+    "কৃষি ও প্রাণিসম্পদ মন্ত্রণালয় জানিয়েছে যে প্রতিবেদন প্রকাশিত হয়েছে।",
+  );
+  assert.ok(genuine.some((claim) => claim.institution.includes("কৃষি ও প্রাণিসম্পদ মন্ত্রণালয়")));
 });
