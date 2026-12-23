@@ -39,3 +39,8 @@ test("phase4y-fp: বৃহত্তম/বৈশিষ্ট্যের/যা
   assert.deepEqual(checkRiverClaims("বৃহত্তম বৈশিষ্ট্যের যা নদীতে পড়ে।", []).flags.map((f) => f.river), []);
   assert.equal(checkRiverClaims("কাবুল নদী বড়।", []).flags.length > 0, true);
 });
+test("v60 batch: ডিসেম্বর not flagged, দাহুক with source ok, কাবুল flagged", () => {
+  assert.deepEqual(checkRiverClaims("ডিসেম্বর মাসে নদীতে পানি কমে।", []).flags.map((f) => f.river), []);
+  assert.deepEqual(checkRiverClaims("দাহুক নদী বড়।", [{ url: "https://x.org", title: "Dahuk", content: "Dahuk river flows" }]).flags.map((f) => f.river), []);
+  assert.equal(checkRiverClaims("কাবুল নদী বড়।", []).flags.length > 0, true);
+});
