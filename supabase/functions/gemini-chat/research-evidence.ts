@@ -451,9 +451,9 @@ export function buildSearchQueries(message: string): string[] {
       qs.push(english + " site:gov.bd");
       const bn = (message ?? "").replace(/[?？।,]/g, " ").trim().slice(0, 120);
       if (bn) qs.push(bn + " site:gov.bd");
-      if (/মাছ|\bfish\b/i.test(combined)) qs.push("ইলিশ জাতীয় মাছ site:gov.bd");
+      if (/মাছ|\bfish\b/i.test(combined)) qs.push("ইলিশ জাতীয় মাছ site:gov.bd"); qs.push("Hilsha national fish site:gov.bd");
     }
-    return qs.slice(0, 5);
+    return qs.slice(0, 6);
   }
   return buildFallbackQueries(message);
 }
@@ -556,7 +556,7 @@ export const MAX_RESEARCH_SEARCHES = 3;
 export function shouldRetrySearch(sufficient: boolean, attempts: number, maxAttempts = MAX_RESEARCH_SEARCHES, pendingEntityQueries = 0): boolean {
   // Phase 4Q: entity-query coverage before early stopping; total cap
   // = initial search + up to 4 entity queries.
-  if (pendingEntityQueries > 0) return attempts < 1 + 5;
+  if (pendingEntityQueries > 0) return attempts < 1 + 6;
   if (sufficient) return false;
   if (attempts >= maxAttempts) return false;
   return true;

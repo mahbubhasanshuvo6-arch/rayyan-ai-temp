@@ -9,7 +9,7 @@ test("4Q four entity queries generated", () => {
 });
 test("4Q entity coverage before early stop, cap kept", () => {
   assert.equal(shouldRetrySearch(true,2,undefined,2),true);
-  assert.equal(shouldRetrySearch(true,6,undefined,1),false);
+  assert.equal(shouldRetrySearch(true,7,undefined,1),false);
   assert.equal(shouldRetrySearch(true,3,undefined,0),false);
 });
 test("4Q channel/ba FP fixed", () => {
