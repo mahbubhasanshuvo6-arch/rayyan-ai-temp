@@ -532,6 +532,15 @@ export function assessResearchSources<T extends { url: string; content?: string;
       reject(source, "irrelevant_excerpt");
       continue;
     }
+    // Foreign Tier B .gov (plain .gov, not .gov.bd): "Bangladesh" alone
+    // is not relevance — a distinctive entity term must appear.
+    if (tier === "B" && /\.gov$/.test(host) && englishTerms) {
+      const distinctive = [...new Set(extractContentTokens(englishTerms))].filter((t) => !GENERIC_ENGLISH_RELEVANCE_TERMS.has(t));
+      if (distinctive.length && !distinctive.some((t) => englishTermAppears(content.toLowerCase(), t))) {
+        reject(source, "irrelevant_excerpt");
+        continue;
+      }
+    }
     // Same-article dedup (Phase 3A): normalised URL, DOI, or long title.
     const normUrl = normaliseSourceUrl(effectiveUrl);
     if (normUrl && seenNormalisedUrls.has(normUrl)) {

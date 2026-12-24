@@ -44,3 +44,8 @@ test("v60 batch: ডিসেম্বর not flagged, দাহুক with sour
   assert.deepEqual(checkRiverClaims("দাহুক নদী বড়।", [{ url: "https://x.org", title: "Dahuk", content: "Dahuk river flows" }]).flags.map((f) => f.river), []);
   assert.equal(checkRiverClaims("কাবুল নদী বড়।", []).flags.length > 0, true);
 });
+test("mobile FP: US hatchery excerpt without Bangladesh rejected", async () => {
+  const { excerptMatchesEnglishTerms } = await import("./chat-policy.ts");
+  assert.equal(excerptMatchesEnglishTerms("Meet your national fish hatchery system", "Bangladesh national fish"), false);
+  assert.equal(excerptMatchesEnglishTerms("Hilsa is the national fish of Bangladesh", "Bangladesh national fish"), true);
+});
