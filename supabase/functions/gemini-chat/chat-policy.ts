@@ -539,6 +539,8 @@ export function assessResearchSources<T extends { url: string; content?: string;
       const qt = [...extractContentTokens(query as string), ...extractContentTokens(englishTerms ?? "")];
       const hits = qt.filter((t) => content.toLowerCase().includes(t));
       if (qt.length >= 2 && hits.length < 2) { reject(source, "irrelevant_excerpt"); continue; }
+      const topic = qt.filter((t) => !/বাংলাদেশ|সরকারি|সরকারী|bangladesh|government|national|জাতীয়/.test(t));
+      if (topic.length && !topic.some((t) => content.toLowerCase().includes(t))) { reject(source, "irrelevant_excerpt"); continue; }
     }
     if (tier === "B" && /\.gov$/.test(host) && englishTerms) {
       const distinctive = [...new Set(extractContentTokens(englishTerms))].filter((t) => !GENERIC_ENGLISH_RELEVANCE_TERMS.has(t));
