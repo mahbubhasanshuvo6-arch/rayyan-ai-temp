@@ -39,6 +39,7 @@
   },
   "overrides": {
     "semver": "^7.5.2",
-    "plist": "^5.0.1"
+    "plist": "^5.0.1",
+    "postcss-selector-parser": "^6.1.6"
   }
 }
