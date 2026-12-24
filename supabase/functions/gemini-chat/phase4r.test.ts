@@ -49,3 +49,8 @@ test("mobile FP: US hatchery excerpt without Bangladesh rejected", async () => {
   assert.equal(excerptMatchesEnglishTerms("Meet your national fish hatchery system", "Bangladesh national fish"), false);
   assert.equal(excerptMatchesEnglishTerms("Hilsa is the national fish of Bangladesh", "Bangladesh national fish"), true);
 });
+test("gov.bd fallback query for national fact", async () => {
+  const { buildSearchQueries } = await import("./research-evidence.ts");
+  const qs = buildSearchQueries("বাংলাদেশের জাতীয় মাছ কী?");
+  assert.equal(qs.some((q) => q.includes("site:gov.bd")), true);
+});

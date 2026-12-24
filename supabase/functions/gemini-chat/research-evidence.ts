@@ -444,7 +444,11 @@ export function buildSearchQueries(message: string): string[] {
   }
   if (english) {
     const hints = sourceHintsFor(english, message);
-    return hints ? [english, english + " " + hints] : [english];
+    const qs = hints ? [english, english + " " + hints] : [english];
+    // Bangladesh national-fact questions: add a gov.bd-targeted query so
+    // official sources are retrieved (excerpt must still prove the claim).
+    if (hasBangladeshContext && /জাতীয়|\bnational\b/i.test(combined)) qs.push(english + " site:gov.bd");
+    return qs.slice(0, 4);
   }
   return buildFallbackQueries(message);
 }
