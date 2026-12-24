@@ -556,7 +556,7 @@ export const MAX_RESEARCH_SEARCHES = 3;
 export function shouldRetrySearch(sufficient: boolean, attempts: number, maxAttempts = MAX_RESEARCH_SEARCHES, pendingEntityQueries = 0): boolean {
   // Phase 4Q: entity-query coverage before early stopping; total cap
   // = initial search + up to 4 entity queries.
-  if (pendingEntityQueries > 0) return attempts < 1 + 4;
+  if (pendingEntityQueries > 0) return attempts < 1 + 5;
   if (sufficient) return false;
   if (attempts >= maxAttempts) return false;
   return true;
