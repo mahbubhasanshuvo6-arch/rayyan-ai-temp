@@ -1804,7 +1804,8 @@ async function tavilySearch(query: string, maxResults = 5, depth: "basic" | "adv
         "Authorization": `Bearer ${TAVILY_KEY}`,
       },
       body: JSON.stringify({
-        query: q,
+        query: q.replace(/\s*site:gov\.bd\b/g, ""),
+        ...(q.includes("site:gov.bd") ? { include_domains: ["gov.bd"] } : {}),
         max_results: Math.min(Math.max(maxResults, 1), 8),
         search_depth: depth,
         exclude_domains: ADULT_DOMAIN_EXCLUDE_LIST,
