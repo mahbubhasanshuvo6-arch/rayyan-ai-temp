@@ -78,6 +78,7 @@ test("F2: L1 Bangla question builds an English query + a source-hinted variant",
     "Bangladesh national fish",
     "Bangladesh national fish fisheries research gov.bd DOI",
     "Bangladesh national fish site:gov.bd",
+    "বাংলাদেশের জাতীয় মাছ কী site:gov.bd",
   ]);
 });
 
@@ -119,6 +120,7 @@ test("F2: a topic with no source-hint rule gets only the English query", () => {
   assert.deepEqual(buildSearchQueries("বাংলাদেশের জাতীয় ফুল কী?"), [
     "Bangladesh national flower",
     "Bangladesh national flower site:gov.bd",
+    "বাংলাদেশের জাতীয় ফুল কী site:gov.bd",
   ]);
 });
 
