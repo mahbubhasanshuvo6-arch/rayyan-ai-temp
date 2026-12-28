@@ -448,10 +448,10 @@ export function buildSearchQueries(message: string): string[] {
     // Bangladesh national-fact questions: add a gov.bd-targeted query so
     // official sources are retrieved (excerpt must still prove the claim).
     if (hasBangladeshContext && /জাতীয়|\bnational\b/i.test(combined)) {
+      if (/মাছ/.test(message ?? "")) { qs.push("Hilsha national fish site:afd.gov.bd"); qs.push("ইলিশ জাতীয় মাছ site:gov.bd"); qs.push("Hilsha national fish site:gov.bd"); }
       qs.push(english + " site:gov.bd");
       const bn = (message ?? "").replace(/[?？।,]/g, " ").trim().slice(0, 120);
       if (bn) qs.push(bn + " site:gov.bd");
-      if (/মাছ/.test(message ?? "")) { qs.push("ইলিশ জাতীয় মাছ site:gov.bd"); qs.push("Hilsha national fish site:gov.bd"); qs.push("Hilsha national fish site:afd.gov.bd"); }
     }
     return qs.slice(0, 7);
   }
@@ -556,7 +556,7 @@ export const MAX_RESEARCH_SEARCHES = 3;
 export function shouldRetrySearch(sufficient: boolean, attempts: number, maxAttempts = MAX_RESEARCH_SEARCHES, pendingEntityQueries = 0): boolean {
   // Phase 4Q: entity-query coverage before early stopping; total cap
   // = initial search + up to 4 entity queries.
-  if (pendingEntityQueries > 0) return attempts < 1 + 7;
+  if (pendingEntityQueries > 0) return attempts < 7; // actual Tavily cap: initial + planned <= 7
   if (sufficient) return false;
   if (attempts >= maxAttempts) return false;
   return true;

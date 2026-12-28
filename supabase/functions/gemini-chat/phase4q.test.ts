@@ -9,10 +9,28 @@ test("4Q four entity queries generated", () => {
 });
 test("4Q entity coverage before early stop, cap kept", () => {
   assert.equal(shouldRetrySearch(true,2,undefined,2),true);
-  assert.equal(shouldRetrySearch(true,8,undefined,1),false);
+  assert.equal(shouldRetrySearch(true,7,undefined,1),false);
   assert.equal(shouldRetrySearch(true,3,undefined,0),false);
 });
 test("4Q channel/ba FP fixed", () => {
   const src=[{url:"https://pmc.ncbi.nlm.nih.gov/articles/PMC10333623",title:"PMC",content:"Shahbazpur Channel Tetulia River Meghna estuary discharge"}];
   assert.deepEqual(checkRiverClaims("শাহাবাজপুর চ্যানেল বা নদী",src).flags,[]);
+});
+
+test("mandatory AFD query is planned within actual cap 7", () => {
+  const qs = buildSearchQueries("বাংলাদেশের জাতীয় মাছ কোনটি?");
+  assert.ok(qs.indexOf("Hilsha national fish site:afd.gov.bd") >= 0 && qs.indexOf("Hilsha national fish site:afd.gov.bd") < 6);
+  assert.equal(shouldRetrySearch(true, 6, undefined, 1), true);
+  assert.equal(shouldRetrySearch(true, 7, undefined, 1), false);
+});
+
+test("actual Tavily execution simulation: cap 7 and AFD executed", () => {
+  const qs = buildSearchQueries("বাংলাদেশের জাতীয় মাছ কোনটি?");
+  let attempts = 1; const executed: string[] = ["initial"];
+  for (let qi = 0; qi < qs.length; qi++) {
+    if (!shouldRetrySearch(true, attempts, undefined, qs.length - qi)) break;
+    attempts += 1; executed.push(qs[qi]);
+  }
+  assert.ok(executed.length <= 7);
+  assert.ok(executed.includes("Hilsha national fish site:afd.gov.bd"));
 });

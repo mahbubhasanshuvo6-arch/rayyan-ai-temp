@@ -77,11 +77,11 @@ test("F2: L1 Bangla question builds an English query + a source-hinted variant",
   assert.deepEqual(buildSearchQueries("বাংলাদেশের জাতীয় মাছ কী?"), [
     "Bangladesh national fish",
     "Bangladesh national fish fisheries research gov.bd DOI",
-    "Bangladesh national fish site:gov.bd",
-    "বাংলাদেশের জাতীয় মাছ কী site:gov.bd",
+    "Hilsha national fish site:afd.gov.bd",
     "ইলিশ জাতীয় মাছ site:gov.bd",
     "Hilsha national fish site:gov.bd",
-    "Hilsha national fish site:afd.gov.bd",
+    "Bangladesh national fish site:gov.bd",
+    "বাংলাদেশের জাতীয় মাছ কী site:gov.bd",
   ]);
 });
 
