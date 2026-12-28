@@ -81,6 +81,7 @@ test("F2: L1 Bangla question builds an English query + a source-hinted variant",
     "বাংলাদেশের জাতীয় মাছ কী site:gov.bd",
     "ইলিশ জাতীয় মাছ site:gov.bd",
     "Hilsha national fish site:gov.bd",
+    "Hilsha national fish site:afd.gov.bd",
   ]);
 });
 

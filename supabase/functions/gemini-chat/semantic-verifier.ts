@@ -142,7 +142,7 @@ for (const t of claimTokens) if (excerptTokens.has(t)) overlap += 1;
 if (overlap === 0) return;
 scored.push({ sourceIndex: i + 1, excerpt: content, score: overlap });
 });
-scored.sort((a, b) => b.score - a.score);
+scored.sort((a, b) => b.score - a.score || a.sourceIndex - b.sourceIndex);
 return scored.slice(0, maxExcerpts).map(({ sourceIndex, excerpt }) => ({
 sourceIndex,
 excerpt,
@@ -503,7 +503,7 @@ export function truncateExcerpt(
   // quality under shrink) over a blind character window.
   const sentences = text.split(/(?<=[.!?।])\s+/);
   const claimTokens = extractContentTokens(claim).map((t) => t.toLowerCase());
-  const scored = sentences.map((s) => ({ s, hits: claimTokens.filter((t) => s.toLowerCase().includes(t)).length })).sort((a, b) => b.hits - a.hits);
+  const scored = sentences.map((s, idx) => ({ s, idx, hits: claimTokens.filter((t) => s.toLowerCase().includes(t)).length })).sort((a, b) => b.hits - a.hits || a.sourceIndex - b.sourceIndex);
   const picked: string[] = [];
   let used = 0;
   for (const { s } of scored) {
