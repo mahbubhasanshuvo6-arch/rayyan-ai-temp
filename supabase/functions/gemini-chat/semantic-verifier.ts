@@ -503,7 +503,7 @@ export function truncateExcerpt(
   // quality under shrink) over a blind character window.
   const sentences = text.split(/(?<=[.!?।])\s+/);
   const claimTokens = extractContentTokens(claim).map((t) => t.toLowerCase());
-  const scored = sentences.map((s, idx) => ({ s, idx, hits: claimTokens.filter((t) => s.toLowerCase().includes(t)).length })).sort((a, b) => b.hits - a.hits || a.sourceIndex - b.sourceIndex);
+  const scored = sentences.map((s, idx) => ({ s, idx, hits: claimTokens.filter((t) => s.toLowerCase().includes(t)).length })).sort((a, b) => b.hits - a.hits || a.idx - b.idx);
   const picked: string[] = [];
   let used = 0;
   for (const { s } of scored) {
