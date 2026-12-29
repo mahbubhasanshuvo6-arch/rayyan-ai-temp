@@ -34,3 +34,10 @@ test("actual Tavily execution simulation: cap 7 and AFD executed", () => {
   assert.ok(executed.length <= 7);
   assert.ok(executed.includes("Hilsha national fish site:afd.gov.bd"));
 });
+
+test("AFD payload targeting in index.ts source", async () => {
+  const { readFileSync } = await import("node:fs");
+  const src = readFileSync(new URL("./index.ts", import.meta.url), "utf8");
+  assert.ok(src.includes('q.includes("site:afd.gov.bd") ? { include_domains: ["afd.gov.bd"] }'));
+  assert.ok(src.includes('q.includes("site:gov.bd") ? { include_domains: ["gov.bd"] }'));
+});
