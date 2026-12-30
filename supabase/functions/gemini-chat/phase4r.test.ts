@@ -1,6 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { checkRiverClaims } from "./research-evidence.ts";
+// Coldspire step-1 tests ride along here because CI lists test files
+// explicitly; importing registers them without a workflow change.
+import "./coldspire.test.ts";
+import "./bundle.test.ts";
 const src=[{url:"https://pmc.ncbi.nlm.nih.gov/articles/PMC10333623",title:"PMC",content:"Shahbazpur Channel Tetulia River Meghna estuary"}];
 test("4R FP stopwords বাংলাদেশের/বরং/স্বতন্ত্র/চ্যানেল/বা/এবং", () => {
   assert.deepEqual(checkRiverClaims("বাংলাদেশের শাহবাজপুর চ্যানেল, বরং স্বতন্ত্র নদী বা শাখা এবং তেতুলিয়া নদী",src).flags,[]);

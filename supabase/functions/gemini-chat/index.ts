@@ -51,8 +51,12 @@ import { assessResearchSources, fallbackOutputTokens, isBlockedAdultHost, parseR
 import { buildInsufficientWarning, buildModelObservability, buildResearchObservability, buildSearchQueries, checkMonthClaims, checkPlainAnswerFactuality, checkRiverClaims, decideHardModelRetry, claimStatusForReply, countRejectionReasons, downgradeVerifiedText, findUnsupportedCitations,
   stripUnsupportedCitations, mapClaimEvidence, mergeSearchResults, planFollowupGroqModels, planInitialModels, MODEL_VISIBLE_SOURCES, modelVisibleSources, shouldRetrySearch, sourceDisplayLabel, translateSearchTerms, truncateText, validateCitations, type ModelFailure } from "./research-evidence.ts";
 import { shouldVerifySemantically, verifyClaims } from "./semantic-verifier.ts";
-// Direct outbound page fetching is intentionally disabled until DNS pinning or a
-// trusted outbound proxy is implemented. Tavily search-result snippets remain enabled.
+import { enrichSourcesWithColdspire } from "./coldspire.ts";
+// Direct outbound page fetching remains disabled (DNS-rebinding/TOCTOU).
+// Coldspire enrichment (MD-approved isolated step 1, 2026-12-31) fetches
+// full-page text ONLY through the Coldspire outbound proxy, ONLY for
+// already-qualified allowlisted gov/institutional sources, and falls back
+// to the Tavily snippet on any failure. See coldspire.ts safety contract.
 
 // Review (2026-12-10): the service-role client created in the handler is
 // SupabaseClient<any, "public", "public", any, any>, but the generic-default
@@ -97,6 +101,9 @@ const GEMINI_KEY = Deno.env.get("GEMINI_API_KEY") ?? "";
 const GROQ_KEY = Deno.env.get("GROQ_API_KEY") ?? "";
 const OPENROUTER_KEY = (Deno.env.get("OPENROUTER_API_KEY") ?? "").trim().replace(/^["'`]|["'`]$/g, "");
 const TAVILY_KEY = (Deno.env.get("TAVILY_API_KEY") ?? "").trim().replace(/^["'`]|["'`]$/g, "");
+// Coldspire key: Supabase secret env only, never hardcoded or logged.
+// Missing key simply disables enrichment (Tavily-only behaviour).
+const COLDSPIRE_KEY = (Deno.env.get("COLDSPIRE_API_KEY") ?? "").trim().replace(/^["'`]|["'`]$/g, "");
 const HF_TOKEN = (Deno.env.get("HF_TOKEN") ?? "").trim().replace(/^["'`]|["'`]$/g, "");
 const OLLAMA_KEY = (Deno.env.get("OLLAMA_API_KEY") ?? "").trim().replace(/^["'`]|["'`]$/g, "");
 
@@ -1719,6 +1726,8 @@ interface TavilyResult {
   trustTier?: "A" | "B";
   sourceKind?: "primary" | "secondary" | "reference";
   pageChecked?: boolean;
+  // Set only when Coldspire full-page text replaced the Tavily snippet.
+  coldspireEnriched?: boolean;
 }
 interface TavilyResponse {
   ok: boolean;
@@ -1882,7 +1891,12 @@ function formatTavilyForModel(tav: TavilyResponse): string {
     const label = r.trustTier
       ? `Source: ${sourceDisplayLabel(r.trustTier, r.sourceKind ?? "secondary", r.published_date)}${r.pageChecked ? " · পূর্ণ পৃষ্ঠা যাচাই করা হয়েছে" : " · স্নিপেট"}`
       : null;
-    return `[${i + 1}] ${r.title}\nURL: ${r.url}${label ? `\n${label}` : ""}\n${r.content.slice(0, 800)}`;
+    // Coldspire full-page text is untrusted page data: fence it so embedded
+    // instructions in a page cannot act as model instructions.
+    const body = r.pageChecked
+      ? `<excerpt>\n${r.content.slice(0, 800)}\n</excerpt>`
+      : r.content.slice(0, 800);
+    return `[${i + 1}] ${r.title}\nURL: ${r.url}${label ? `\n${label}` : ""}\n${body}`;
   });
   return `\n\nWEB SEARCH RESULTS (from Tavily — cite these URLs verbatim, do not invent or modify URLs):\n${lines.join("\n\n")}\n\nWhen you use information from these results, cite the source as a numbered reference using the exact URL above. Clearly distinguish web-sourced facts from your own explanation. If the results do not fully answer the question, say so and supplement with your own knowledge marked as general explanation.`;
 }
@@ -3606,19 +3620,26 @@ Deno.serve(async (req: Request) => {
             // Tavily snippet and explicitly mark the page as not checked.
             // Snippet-only evidence is intentional until safe page fetching exists.
             const qualifiedMetaByUrl = new Map(sourceAssessment.qualifiedMeta.map((m) => [m.url, m]));
-            const enrichedSources: TavilyResult[] = [];
-            for (const r of sourceAssessment.qualifiedSources) {
+            const baseEnriched: TavilyResult[] = sourceAssessment.qualifiedSources.map((r) => {
               const meta = qualifiedMetaByUrl.get(r.url);
-              const enriched: TavilyResult = {
-                ...r,
-                trustTier: meta?.tier,
-                sourceKind: meta?.kind,
-                pageChecked: false,
-              };
-              // Deliberately do not fetch r.url here. The source remains a
-              // search-result excerpt and pageChecked stays false until a
-              // connection-pinned fetch implementation is available.
-              enrichedSources.push(enriched);
+              return { ...r, trustTier: meta?.tier, sourceKind: meta?.kind, pageChecked: false };
+            });
+            // Coldspire enrichment: never fetch r.url directly here. At most
+            // 3 already-qualified allowlisted pages are read through the
+            // Coldspire proxy; any failure keeps the Tavily snippet and
+            // pageChecked=false. Judge/guards below consume enrichedSources
+            // so they judge the same evidence the model was shown.
+            const coldspireResult = await enrichSourcesWithColdspire(baseEnriched, {
+              apiKey: COLDSPIRE_KEY,
+              tierForUrl: (url) => qualifiedMetaByUrl.get(url)?.tier ?? null,
+              queryTerms: englishSearchTerms.split(/\s+/).filter(Boolean),
+            });
+            const enrichedSources: TavilyResult[] = coldspireResult.sources;
+            if (coldspireResult.attempted > 0) {
+              void logUsage(supabase, "coldspire", "coldspire-scrape", "web_search", 0, 0, 0,
+                coldspireResult.enriched > 0 ? "success" : "error",
+                coldspireResult.enriched > 0 ? null : "coldspire enrichment fell back to snippets",
+                userId, ownerLabel);
             }
             const qualifiedTav = { ...tav, results: enrichedSources };
             const researchContext = formatTavilyForModel(qualifiedTav);
@@ -3888,7 +3909,7 @@ Deno.serve(async (req: Request) => {
               // Phase 1: re-filter before appending — unfiltered sources must
               // never reach a user-visible reply (tavilySearch already
               // filters; this is defense in depth).
-              const safeResults = sourceAssessment.qualifiedSources;
+              const safeResults = enrichedSources;
               // MEDIUM-02: the model was shown only the first
               // MODEL_VISIBLE_SOURCES qualified sources (formatTavilyForModel
               // numbers them [1]..[3]). Validate citations against exactly
@@ -4004,9 +4025,9 @@ Deno.serve(async (req: Request) => {
               }
               void logUsage(supabase, followUp.provider, followUp.model, "chat", followUp.pt + result.pt, followUp.ct, followUp.total + result.total, "success", null, userId, ownerLabel);
               // Also return the sources so the frontend can render them.
-              const sources = sourceAssessment.qualifiedSources.map((r) => {
+              const sources = enrichedSources.map((r) => {
                 const meta = qualifiedMetaByUrl.get(r.url);
-                return { title: r.title, url: r.url, tier: meta?.tier, kind: meta?.kind, published_date: r.published_date, https_upgraded: meta?.httpsUpgraded ?? false };
+                return { title: r.title, url: r.url, tier: meta?.tier, kind: meta?.kind, published_date: r.published_date, https_upgraded: meta?.httpsUpgraded ?? false, page_checked: r.pageChecked ?? false, coldspire_enriched: r.coldspireEnriched ?? false };
               });
               return json({
                 reply: citedText,
