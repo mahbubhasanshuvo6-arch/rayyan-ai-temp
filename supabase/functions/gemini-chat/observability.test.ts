@@ -65,11 +65,13 @@ test("AFD retrieval tracking: executed AFD query + returned AFD domain detected"
   assert.deepEqual(diag.query_execution[0].domains, { "afd.gov.bd": 1 });
 });
 
-test("AFD qualification rejection: returned but gate-rejected is distinguishable (gate unchanged)", () => {
-  const afd = { url: AFD_URL, title: "Operation JATKA", content: AFD_EXCERPT };
+test("AFD qualification: entity+phrase excerpt qualifies after Phase 6; entity-less AFD page still gate-rejected and distinguishable", () => {
+  const qualified = assessResearchSources([{ url: AFD_URL, title: "Operation JATKA", content: AFD_EXCERPT }], Q, translateSearchTerms(Q));
+  assert.equal(qualified.qualifiedSources.length, 1);
+  const afd = { url: AFD_URL, title: "Armed Forces Division", content: "The Armed Forces Division is an inter-services department of the ministry responsible for coordinating the army, navy and air force headquarters, joint exercises, disaster response and ceremonial duties throughout the year." };
   const a = assessResearchSources([afd, TEACHERS], Q, translateSearchTerms(Q));
   const afdRejection = a.rejectedReasons.find((r) => r.url === AFD_URL);
-  assert.ok(afdRejection, "AFD opening excerpt is rejected by existing gate");
+  assert.ok(afdRejection, "entity-less AFD excerpt is still rejected by gate");
   assert.equal(afdRejection.reason, "irrelevant_excerpt");
   const diag = buildSearchDiagnostics(
     [{ query: "Hilsha national fish site:afd.gov.bd", ok: true, resultUrls: [AFD_URL, TEACHERS.url], rawResultCount: 2 }],

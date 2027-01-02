@@ -283,13 +283,39 @@ function englishTermAppears(haystackLower: string, term: string): boolean {
  * search terms under the generic-word guard described above?
  * Returns false when there are no usable English terms.
  */
+// Batch 4 Phase 6 (2027-01-02): narrow national-symbol correction.
+// Live v75 evidence: AFD query executed, afd.gov.bd results returned, but
+// every AFD excerpt was rejected irrelevant_excerpt because the English
+// terms are all generic ("Bangladesh national fish government") and the
+// AFD excerpt ("Hilsha is our national fish ...") lacks "Bangladesh" and
+// "government". The correction accepts ONLY when the excerpt carries BOTH
+// the exact "national <symbol>" phrase AND a distinctive entity name for
+// that symbol. Negative controls: "national fish of Thailand" (no hilsa
+// entity) and "Bangladesh national cricket" (no phrase/entity) still fail.
+// Tier, HTTPS, excerpt minimum, independence and Judge are unchanged;
+// relevance alone never proves a claim (no deterministic override).
+const NATIONAL_SYMBOL_ENTITIES: Record<string, string[]> = {
+  fish: ["hilsa", "hilsha", "ilisha", "tenualosa", "ইলিশ"],
+  fruit: ["jackfruit", "কাঁঠাল"],
+  flower: ["shapla", "শাপলা"],
+  bird: ["magpie", "দোয়েল"],
+};
+
 export function excerptMatchesEnglishTerms(content: string, englishTerms: string): boolean {
   const terms = [...new Set(extractContentTokens(englishTerms ?? ""))];
   if (terms.length === 0) return false;
   const hay = (content ?? "").toLowerCase();
   const matched = terms.filter((t) => englishTermAppears(hay, t));
   if (matched.some((t) => !GENERIC_ENGLISH_RELEVANCE_TERMS.has(t))) return true;
-  return terms.length >= 2 && matched.length === terms.length;
+  if (terms.length >= 2 && matched.length === terms.length) return true;
+  if (terms.includes("national")) {
+    for (const [symbol, entities] of Object.entries(NATIONAL_SYMBOL_ENTITIES)) {
+      if (!terms.includes(symbol)) continue;
+      if (!hay.includes(`national ${symbol}`)) continue;
+      if (entities.some((e) => hay.includes(e))) return true;
+    }
+  }
+  return false;
 }
 
 /**

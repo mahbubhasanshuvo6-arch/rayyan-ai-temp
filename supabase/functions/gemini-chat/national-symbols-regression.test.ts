@@ -117,3 +117,36 @@ test("citation validation gap: bare institution claims are not flagged", () => {
   // "দৈনিক আজ") appears in the provided sources — and "BDMA" / "Fish and
   // Deer Research Institute" does not exist at all.
 });
+
+// Batch 4 Phase 6: narrow national-symbol relevance correction + negative controls.
+import { assessResearchSources, excerptMatchesEnglishTerms } from "./chat-policy.ts";
+
+const AFD_EXCERPT = "Operation JATKA and Fishery Protection. Hilsha is our national fish. The Armed Forces Division conducts operations to protect jatka and ensure safe breeding of hilsa in the rivers and coastal areas of the sea boundary every year.";
+const EN_TERMS = "Bangladesh national fish government";
+
+test("AFD-style excerpt passes: distinctive entity + national fish phrase", () => {
+  assert.equal(excerptMatchesEnglishTerms(AFD_EXCERPT, EN_TERMS), true);
+});
+
+test("negative control: Thailand national fish does not pass", () => {
+  const th = "The Siamese fighting fish is the national fish of Thailand, officially declared in 2019. It is known for its vibrant colours and is kept in aquariums across the country and the region for many years now.";
+  assert.equal(excerptMatchesEnglishTerms(th, EN_TERMS), false);
+});
+
+test("negative control: Bangladesh national cricket does not pass", () => {
+  const cr = "Cricket is the most popular sport in Bangladesh and the national cricket team plays international matches at home and abroad. The government supports the board through the ministry of youth and sports of the country.";
+  assert.equal(excerptMatchesEnglishTerms(cr, EN_TERMS), false);
+});
+
+test("negative control: irrelevant gov excerpt does not pass", () => {
+  const ir = "The district administration office provides land records, certificates and public services to citizens. Office hours are from nine in the morning to five in the evening on working days throughout the year.";
+  assert.equal(excerptMatchesEnglishTerms(ir, EN_TERMS), false);
+});
+
+test("AFD source qualifies in assessResearchSources, Thailand gov-style does not", () => {
+  const q = "বাংলাদেশের জাতীয় মাছ কোনটি? নির্ভরযোগ্য সরকারি উৎসসহ উত্তর দাও।";
+  const afd = assessResearchSources([{ url: "https://afd.gov.bd/Operation-JATKA-and-Fishery-Protection", content: AFD_EXCERPT, title: "Operation JATKA" }], q, EN_TERMS);
+  assert.equal(afd.qualifiedSources.length, 1);
+  const th = assessResearchSources([{ url: "https://fisheries.gov.bd/thailand-page", content: "The Siamese fighting fish is the national fish of Thailand, officially declared in 2019. It is known for its vibrant colours and is kept in aquariums across the country and the region for many years now.", title: "Thailand" }], q, EN_TERMS);
+  assert.equal(th.qualifiedSources.length, 0);
+});
