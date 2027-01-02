@@ -48,7 +48,7 @@
 
 import { createClient, type SupabaseClient } from "npm:@supabase/supabase-js@2.57.4";
 import { assessResearchSources, fallbackOutputTokens, isBlockedAdultHost, parseRateLimitRetrySeconds, researchTrustTier, shouldSearchWeb, sourceKind } from "./chat-policy.ts";
-import { buildInsufficientWarning, buildModelObservability, buildResearchObservability, buildSearchQueries, checkMonthClaims, checkPlainAnswerFactuality, checkRiverClaims, decideHardModelRetry, claimStatusForReply, countRejectionReasons, downgradeVerifiedText, findUnsupportedCitations,
+import { buildInsufficientWarning, buildModelObservability, buildResearchObservability, buildSearchDiagnostics, buildSearchQueries, checkMonthClaims, checkPlainAnswerFactuality, checkRiverClaims, decideHardModelRetry, claimStatusForReply, countRejectionReasons, downgradeVerifiedText, findUnsupportedCitations,
   stripUnsupportedCitations, mapClaimEvidence, mergeSearchResults, planFollowupGroqModels, planInitialModels, MODEL_VISIBLE_SOURCES, modelVisibleSources, shouldRetrySearch, sourceDisplayLabel, translateSearchTerms, truncateText, validateCitations, type ModelFailure } from "./research-evidence.ts";
 import { shouldVerifySemantically, verifyClaims } from "./semantic-verifier.ts";
 import { enrichSourcesWithColdspire } from "./coldspire.ts";
@@ -3539,6 +3539,9 @@ Deno.serve(async (req: Request) => {
             // response to an empty first search.
             let searchAttempts = 1;
             let allSearchResults = filterTavilyResults(tav.results);
+            // Batch 1 observability: per-query execution records (counts +
+            // hostnames only, no raw Tavily content is retained).
+            const queryExecutions: Array<{ query: string; ok: boolean; resultUrls: string[]; rawResultCount: number }> = [{ query: String(toolReq.args.query), ok: tav.ok, resultUrls: allSearchResults.map((r) => r.url), rawResultCount: tav.results.length }];
             // Phase 3C (F2 fix): bilingual relevance gate. The English
             // search terms of the Bangla question are passed alongside the
             // raw message, so an English institutional excerpt is no longer
@@ -3566,11 +3569,13 @@ Deno.serve(async (req: Request) => {
               searchQueries.push(entityQueries[qi]);
             }
             const entityResults = await Promise.all(plannedQueries.map((pq) => tavilySearch(pq.query, 8, pq.depth)));
-            for (const ftav of entityResults) {
+            entityResults.forEach((ftav, fi) => {
               void logUsage(supabase, "tavily", "tavily-search", "web_search", 0, 0, 0, ftav.ok ? "success" : "error", ftav.error, userId, ownerLabel);
-              if (!ftav.ok) continue;
-              allSearchResults = mergeSearchResults(allSearchResults, filterTavilyResults(ftav.results));
-            }
+              const filtered = ftav.ok ? filterTavilyResults(ftav.results) : [];
+              queryExecutions.push({ query: plannedQueries[fi].query, ok: ftav.ok, resultUrls: filtered.map((r) => r.url), rawResultCount: ftav.results.length });
+              if (!ftav.ok) return;
+              allSearchResults = mergeSearchResults(allSearchResults, filtered);
+            });
             if (plannedQueries.length) sourceAssessment = assessResearchSources(allSearchResults, message, englishSearchTerms);
             if (!sourceAssessment.sufficient) {
               const rejectionCounts = countRejectionReasons(sourceAssessment.rejectedReasons);
@@ -3610,6 +3615,7 @@ Deno.serve(async (req: Request) => {
                 qualified_sources: sourceAssessment.qualifiedSources.map((r) => ({ url: r.url, title: r.title, tier: researchTrustTier((() => { try { return new URL(r.url).hostname; } catch { return ""; } })()) })),
                 search_queries: observability.search_queries,
                 rejected_sources: observability.rejected_sources,
+                search_diagnostics: buildSearchDiagnostics(queryExecutions, sourceAssessment.rejectedReasons, sourceAssessment.qualifiedSources.map((r) => r.url)),
                 ...modelObs(),
               });
             }
@@ -4051,6 +4057,8 @@ Deno.serve(async (req: Request) => {
                 // Phase 3C (observability): queries sent, same evidence
                 // field as the insufficient response (redacted/capped).
                 search_queries: buildResearchObservability(searchQueries, []).search_queries,
+                rejected_sources: buildResearchObservability(searchQueries, sourceAssessment.rejectedReasons).rejected_sources.slice(0, 20),
+                search_diagnostics: buildSearchDiagnostics(queryExecutions, sourceAssessment.rejectedReasons, sourceAssessment.qualifiedSources.map((r) => r.url)),
                 usage: { pt: followUp.pt + result.pt, ct: followUp.ct, total: followUp.total + result.total, cost: estimateCost(followUp.model, followUp.pt + result.pt, followUp.ct) },
                 // Fast Response System (v22): per-request performance measurement.
                 timing: { ttft_ms: Date.now() - reqStart, total_ms: Date.now() - reqStart, fallback: fallbackAttempted },
@@ -4085,6 +4093,8 @@ Deno.serve(async (req: Request) => {
                   return { title: r.title, url: r.url, tier: meta?.tier, kind: meta?.kind, published_date: r.published_date };
                 }),
                 search_queries: buildResearchObservability(searchQueries, []).search_queries,
+                rejected_sources: buildResearchObservability(searchQueries, sourceAssessment.rejectedReasons).rejected_sources.slice(0, 20),
+                search_diagnostics: buildSearchDiagnostics(queryExecutions, sourceAssessment.rejectedReasons, sourceAssessment.qualifiedSources.map((r) => r.url)),
                 usage: { pt: result.pt, ct: result.ct, total: result.total, cost: estimateCost(result.model, result.pt, result.ct) },
               });
             }

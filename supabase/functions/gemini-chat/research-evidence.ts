@@ -637,6 +637,93 @@ export function buildResearchObservability(
   };
 }
 
+// ---------- Batch 1 (2027-01-02): AFD retrieval/qualification diagnostics ----------
+// Distinguishes "Tavily never returned afd.gov.bd" from "returned but
+// rejected at qualification" without storing raw Tavily responses or any
+// excerpt/title content. Only counts, hostnames (no path/query), capped
+// redacted query text and known rejection-reason codes are emitted, so the
+// public response stays bounded and carries no sensitive content.
+
+export interface QueryExecutionInput {
+  query: string;
+  ok: boolean;
+  /** URLs returned for this query AFTER the adult filter (hostnames only are kept). */
+  resultUrls?: string[];
+  /** Raw result count before filtering, when known. */
+  rawResultCount?: number;
+}
+
+export interface SearchDiagnostics {
+  query_execution: Array<{
+    query: string;
+    status: "executed" | "failed";
+    result_count: number;
+    raw_result_count: number;
+    domains: Record<string, number>;
+  }>;
+  afd_tracking: {
+    query_executed: boolean;
+    result_returned: boolean;
+    qualified: boolean;
+    rejection_reasons: ResearchRejectionReason[];
+  };
+  rejected_source_count: number;
+}
+
+const MAX_DIAGNOSTIC_QUERIES = 7;
+const MAX_DIAGNOSTIC_DOMAINS_PER_QUERY = 8;
+
+function diagnosticHost(url: string): string {
+  try {
+    return new URL(String(url ?? "")).hostname.toLowerCase().replace(/^www\./, "").replace(/\.$/, "").slice(0, 100);
+  } catch {
+    return "";
+  }
+}
+
+function isAfdHost(host: string): boolean {
+  return host === "afd.gov.bd" || host.endsWith(".afd.gov.bd");
+}
+
+export function buildSearchDiagnostics(
+  executions: QueryExecutionInput[],
+  rejectedReasons: Array<{ url: string; reason: string }>,
+  qualifiedUrls: string[] = [],
+): SearchDiagnostics {
+  const query_execution = (executions ?? []).slice(0, MAX_DIAGNOSTIC_QUERIES).map((e) => {
+    const urls = Array.isArray(e?.resultUrls) ? e.resultUrls : [];
+    const counts = new Map<string, number>();
+    for (const u of urls) {
+      const host = diagnosticHost(u);
+      if (host) counts.set(host, (counts.get(host) ?? 0) + 1);
+    }
+    const domains: Record<string, number> = {};
+    for (const [host, count] of [...counts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).slice(0, MAX_DIAGNOSTIC_DOMAINS_PER_QUERY)) {
+      domains[host] = count;
+    }
+    return {
+      query: redactSecretShapes(String(e?.query ?? "")).trim().slice(0, 300),
+      status: e?.ok ? "executed" as const : "failed" as const,
+      result_count: urls.length,
+      raw_result_count: typeof e?.rawResultCount === "number" && e.rawResultCount >= 0 ? Math.floor(e.rawResultCount) : urls.length,
+      domains,
+    };
+  });
+  const afdRejections = (rejectedReasons ?? [])
+    .filter((r) => r && (r.reason as ResearchRejectionReason) in REJECTION_LABELS && isAfdHost(diagnosticHost(r.url)))
+    .map((r) => r.reason as ResearchRejectionReason);
+  return {
+    query_execution,
+    afd_tracking: {
+      query_executed: query_execution.some((e) => e.status === "executed" && /site:afd\.gov\.bd/i.test(e.query)),
+      result_returned: (executions ?? []).some((e) => (e?.resultUrls ?? []).some((u) => isAfdHost(diagnosticHost(u)))),
+      qualified: (qualifiedUrls ?? []).some((u) => isAfdHost(diagnosticHost(u))),
+      rejection_reasons: [...new Set(afdRejections)].slice(0, 5),
+    },
+    rejected_source_count: (rejectedReasons ?? []).filter((r) => r && (r.reason as ResearchRejectionReason) in REJECTION_LABELS).length,
+  };
+}
+
 // ---------- Phase 2 factuality guard (plain-answer paths, 2026-12-11) ----------
 // The plain-answer paths (streaming + non-streaming) have NO search results,
 // so an institution cited as a source or a scientific name stated has no
